@@ -132,6 +132,7 @@ async function ensureDevDemoAccount(role: DemoRole, email: string, rawPassword: 
 }
 
 export async function POST(request: Request) {
+  if (process.env.DEMO_LOGIN_ENABLED?.trim().toLowerCase() !== "true") {
   const demoFlag = process.env.DEMO_LOGIN_ENABLED?.trim().toLowerCase();
   if (process.env.NODE_ENV === "production" || demoFlag === "false") {
     return NextResponse.json({ error: "Demo sign-in is unavailable." }, { status: 404 });
