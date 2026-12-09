@@ -23,7 +23,7 @@ import { ThemeToggle } from './ThemeToggle';
 import { canVerifyStudents } from '../lib/permissions';
 
 interface HeaderProps {
-  currentTab: 'home' | 'catalog' | 'collab' | 'support' | 'profile' | 'admin';
+  currentTab: 'home' | 'catalog' | 'collab' | 'support' | 'profile' | 'admin' | 'chat';
   setCurrentTab: (tab: 'home' | 'catalog' | 'collab' | 'support' | 'profile' | 'admin') => void;
   searchQuery: string;
   setSearchQuery: (query: string) => void;
@@ -92,7 +92,7 @@ export const Header: React.FC<HeaderProps> = ({
     onMarkNotificationsRead?.();
   };
 
-  const handleMobileNavigate = (tab: HeaderProps['currentTab']) => {
+  const handleMobileNavigate = (tab: Parameters<HeaderProps['setCurrentTab']>[0]) => {
     setCurrentTab(tab);
     setShowMobileMenu(false);
     mobileMenuButtonRef.current?.focus();
@@ -133,6 +133,14 @@ export const Header: React.FC<HeaderProps> = ({
               <GitPullRequest size={13} /> Collaborate{' '}
               {pendingRequestsCount > 0 && <span className="badge-count">{pendingRequestsCount}</span>}
             </button>
+          )}
+          {!isGuest && (
+            <Link
+              href="/chat"
+              className={`nav-link-btn cursor-pointer ${currentTab === 'chat' ? 'active' : ''}`}
+            >
+              <MessageSquare size={13} /> Mentor Chat
+            </Link>
           )}
           {canAccessAdminDesk && (
             <button
@@ -372,6 +380,21 @@ export const Header: React.FC<HeaderProps> = ({
                   <ShieldCheck size={17} aria-hidden="true" />
                   Admin
                 </button>
+              )}
+              {!isGuest && (
+                <Link
+                  href="/chat"
+                  onClick={() => setShowMobileMenu(false)}
+                  aria-current={currentTab === 'chat' ? 'page' : undefined}
+                  className={`${mobileNavItemClass} ${
+                    currentTab === 'chat'
+                      ? 'bg-[var(--accent-primary-subtle)] text-[var(--accent-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-elevated)] hover:text-[var(--text-pure)]'
+                  }`}
+                >
+                  <MessageSquare size={17} aria-hidden="true" />
+                  Mentor Chat
+                </Link>
               )}
               {!isGuest && (
                 <button
