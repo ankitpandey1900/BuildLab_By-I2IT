@@ -2,14 +2,39 @@ import { z } from "zod";
 
 export const ALLOWED_CHAT_MESSAGE_TYPES = ["TEXT"] as const;
 
+export const CHAT_SCOPES = [
+  "MENTEE_MENTOR",
+  "PROJECT_MENTOR",
+  "PROJECT_OWNER",
+] as const;
+
+export type ChatScope = (typeof CHAT_SCOPES)[number];
+
+export const OPEN_TASK_STATUSES = ["open", "in_progress"] as const;
+
 export const conversationOpenSchema = z
   .object({
+    scope: z.enum(CHAT_SCOPES).optional(),
+    projectId: z.string().trim().min(1, "projectId must not be empty.").optional(),
+    targetUserId: z
+      .string()
+      .trim()
+      .min(1, "targetUserId must not be empty.")
+      .optional(),
     mentorId: z.string().trim().min(1, "mentorId must not be empty.").optional(),
     menteeId: z.string().trim().min(1, "menteeId must not be empty.").optional(),
   })
-  .refine((data) => Boolean(data.mentorId || data.menteeId), {
-    message: "Either mentorId or menteeId is required.",
-  });
+  .refine(
+    (data) =>
+      Boolean(
+        data.mentorId ||
+          data.menteeId ||
+          (data.projectId && data.targetUserId)
+      ),
+    {
+      message: "Either mentorId, menteeId, or projectId and targetUserId are required.",
+    }
+  );
 
 export const sendMessageSchema = z.object({
   conversationId: z.string().trim().min(1, "conversationId is required."),
@@ -57,6 +82,8 @@ export interface ChatMessageDTO {
 
 export interface ChatConversationSummaryDTO {
   id: string;
+  scope?: ChatScope;
+  projectId?: string | null;
   lastMessageAt: string | null;
 }
 
@@ -64,6 +91,8 @@ export interface ChatMentorTabDTO {
   id: string;
   name: string;
   image: string | null;
+  isOnline?: boolean;
+  unreadCount?: number;
   conversation: ChatConversationSummaryDTO | null;
   messages: ChatMessageDTO[];
 }
@@ -75,7 +104,7 @@ export interface ChatSidebarTaskDTO {
   status: string;
   projectId: string;
   assignee: ChatUserSummary | null;
-  mentor: ChatUserSummary;
+  mentor: ChatUserSummary | null;
 }
 
 export interface ChatSidebarProjectDTO {
@@ -84,11 +113,49 @@ export interface ChatSidebarProjectDTO {
   tasks: ChatSidebarTaskDTO[];
 }
 
+export interface ChatParticipantConversationDTO {
+  id: string; // counterpart user ID
+  name: string;
+  image: string | null;
+  roleLabel: string;
+  scope: ChatScope;
+  projectId: string | null;
+  projectName: string | null;
+  isOnline: boolean;
+  unreadCount: number;
+  conversation: ChatConversationSummaryDTO | null;
+  messages: ChatMessageDTO[];
+  assignedTasks?: Array<{
+    id: string;
+    title: string;
+    status: string;
+    isSharedWithCaller: boolean;
+  }>;
+}
+
+export interface ChatOwnerProjectDTO {
+  id: string;
+  name: string;
+  slug: string;
+  members: ChatParticipantConversationDTO[];
+}
+
+export interface ChatMentorProjectDTO {
+  id: string;
+  name: string;
+  slug: string;
+  assignees: ChatParticipantConversationDTO[];
+  tasks: ChatSidebarTaskDTO[];
+}
+
 export interface InitialChatDataDTO {
   currentUser: ChatUserSummary;
   selectedMentorId: string | null;
   mentors: ChatMentorTabDTO[];
   projects: ChatSidebarProjectDTO[];
+  ownerProjects: ChatOwnerProjectDTO[];
+  mentorProjects: ChatMentorProjectDTO[];
+  directConversations: ChatParticipantConversationDTO[];
 }
 
 export interface AuthenticatedSocketUser {

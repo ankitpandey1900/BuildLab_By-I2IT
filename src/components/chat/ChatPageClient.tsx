@@ -11,12 +11,16 @@ interface ChatPageClientProps {
   currentUser: StudentProfile;
   initialNotifications: NotificationItem[];
   initialMentorId?: string | null;
+  initialProjectId?: string | null;
+  initialWorkspaceMode?: "mentee" | "mentor" | "owner" | "direct" | null;
 }
 
 export const ChatPageClient: React.FC<ChatPageClientProps> = ({
   currentUser,
   initialNotifications,
   initialMentorId = null,
+  initialProjectId = null,
+  initialWorkspaceMode = null,
 }) => {
   const router = useRouter();
   const [searchQuery, setSearchQuery] = useState("");
@@ -56,7 +60,11 @@ export const ChatPageClient: React.FC<ChatPageClientProps> = ({
         onSignOut={handleSignOut}
       />
 
-      <MenteeChatWorkspace initialMentorId={initialMentorId} />
+      <MenteeChatWorkspace
+        initialMentorId={initialMentorId}
+        initialProjectId={initialProjectId}
+        initialWorkspaceMode={initialWorkspaceMode}
+      />
     </div>
   );
 };

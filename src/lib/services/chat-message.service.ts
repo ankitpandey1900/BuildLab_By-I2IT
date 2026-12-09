@@ -52,8 +52,7 @@ export async function sendChatMessage(
   const context = await validateMessageContext(
     projectId,
     taskId,
-    conversation.menteeId,
-    conversation.mentorId
+    conversation
   );
 
   const savedMessage = await prisma.$transaction(async (tx) => {

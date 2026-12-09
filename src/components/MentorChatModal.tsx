@@ -24,6 +24,9 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
   const isVerified =
     currentUser.verificationStatus === "VERIFIED" || currentUser.collegeVerified;
   const isGuest = currentUser.isGuest || !currentUser.id;
+  const isProjectOwner = project.owner.id === currentUser.id;
+  const isPrivilegedRole =
+    currentUser.role === "faculty" || currentUser.role === "admin";
 
   if (!isOpen) return null;
 
@@ -57,7 +60,7 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
     );
   }
 
-  if (!isVerified) {
+  if (!isVerified && !isProjectOwner && !isPrivilegedRole) {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
         <div className="w-full max-w-md p-6 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-default)] shadow-2xl space-y-4 text-center">
@@ -107,11 +110,15 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
       >
         <div className="px-4 py-2.5 bg-[#111114] border-b border-[#29292f] flex items-center justify-between gap-3">
           <span className="text-xs font-medium text-[#a1a1aa] truncate">
-            {project.name} · Mentor Chat
+            {project.name} · {isProjectOwner ? "Owner Chat" : "Mentor Chat"}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <Link
-              href="/chat"
+              href={
+                isProjectOwner
+                  ? `/chat?scope=owner&projectId=${encodeURIComponent(project.id)}`
+                  : `/chat?projectId=${encodeURIComponent(project.id)}`
+              }
               onClick={onClose}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#18181b] border border-[#29292f] text-[11px] text-[#c4b5fd] hover:border-[#514166]"
             >
@@ -129,7 +136,11 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
           </div>
         </div>
 
-        <MenteeChatWorkspace embedded initialProjectId={project.id} />
+        <MenteeChatWorkspace
+          embedded
+          initialProjectId={project.id}
+          initialWorkspaceMode={isProjectOwner ? "owner" : undefined}
+        />
       </div>
     </div>
   );

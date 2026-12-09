@@ -5,9 +5,9 @@ import { ApiError, BadRequestError } from "@/lib/errors";
 import { assertRateLimit } from "@/lib/rate-limit";
 import {
   authorizeConversationAccess,
-  resolveAndAuthorizePair,
+  resolveAndAuthorizeConversationTarget,
 } from "@/lib/services/chat-authorization.service";
-import { openOrCreateConversation } from "@/lib/services/chat-conversation.service";
+import { openOrCreateScopedConversation } from "@/lib/services/chat-conversation.service";
 import {
   markConversationMessagesRead,
   sendChatMessage,
@@ -25,7 +25,31 @@ type SocketAck<T = Record<string, unknown>> = (
 const globalForSocket = globalThis as unknown as {
   __buildlabSocketIo?: SocketIOServer;
   __buildlabHttpServer?: HttpServer;
+  __buildlabOnlineUsers?: Map<string, Set<string>>;
 };
+
+function getOnlineUsersMap(): Map<string, Set<string>> {
+  if (!globalForSocket.__buildlabOnlineUsers) {
+    globalForSocket.__buildlabOnlineUsers = new Map<string, Set<string>>();
+  }
+  return globalForSocket.__buildlabOnlineUsers;
+}
+
+export function getOnlineUserIds(): Set<string> {
+  const map = getOnlineUsersMap();
+  const active = new Set<string>();
+  for (const [userId, sockets] of map.entries()) {
+    if (sockets.size > 0) {
+      active.add(userId);
+    }
+  }
+  return active;
+}
+
+export function isUserOnline(userId: string): boolean {
+  const sockets = getOnlineUsersMap().get(userId);
+  return Boolean(sockets && sockets.size > 0);
+}
 
 function getRoomName(conversationId: string): string {
   return `conversation:${conversationId}`;
@@ -100,13 +124,18 @@ async function handleConversationOpen(
       );
     }
 
-    const { menteeId, mentorId } = await resolveAndAuthorizePair(user.id, parsed.data);
-    const conversation = await openOrCreateConversation(menteeId, mentorId);
+    const target = await resolveAndAuthorizeConversationTarget(
+      user.id,
+      parsed.data
+    );
+    const conversation = await openOrCreateScopedConversation(target);
 
     await socket.join(getRoomName(conversation.id));
 
     const readyPayload = {
       conversationId: conversation.id,
+      scope: conversation.scope,
+      projectId: conversation.projectId,
       mentorId: conversation.mentorId,
       menteeId: conversation.menteeId,
       lastMessageAt: conversation.lastMessageAt
@@ -217,6 +246,7 @@ export function initChatSocketServer(httpServer: HttpServer): SocketIOServer {
 
   const io = new SocketIOServer(httpServer, {
     path: "/socket.io",
+    destroyUpgrade: false,
     cors: {
       origin: process.env.BETTER_AUTH_URL || true,
       credentials: true,
@@ -247,6 +277,17 @@ export function initChatSocketServer(httpServer: HttpServer): SocketIOServer {
   });
 
   io.on("connection", (socket) => {
+    const user = getSocketUser(socket);
+    const onlineMap = getOnlineUsersMap();
+    const userSockets = onlineMap.get(user.id) ?? new Set<string>();
+    const wasOffline = userSockets.size === 0;
+    userSockets.add(socket.id);
+    onlineMap.set(user.id, userSockets);
+
+    if (wasOffline) {
+      io.emit("user:presence", { userId: user.id, isOnline: true });
+    }
+
     socket.on("conversation:open", (payload, ack) => {
       void handleConversationOpen(socket, payload, ack);
     });
@@ -265,6 +306,16 @@ export function initChatSocketServer(httpServer: HttpServer): SocketIOServer {
 
     socket.on("typing:stop", (payload) => {
       void handleTypingIndicator(socket, payload, false);
+    });
+
+    socket.on("disconnect", () => {
+      const sockets = onlineMap.get(user.id);
+      if (!sockets) return;
+      sockets.delete(socket.id);
+      if (sockets.size === 0) {
+        onlineMap.delete(user.id);
+        io.emit("user:presence", { userId: user.id, isOnline: false });
+      }
     });
   });
 

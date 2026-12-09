@@ -3,21 +3,27 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { Command, Loader2, MessageSquareText, X } from "lucide-react";
 import type {
-  ChatMentorTabDTO,
+  ChatMentorProjectDTO,
   ChatMessageDTO,
+  ChatOwnerProjectDTO,
   ChatSidebarProjectDTO,
 } from "@/lib/services/chat-types";
-import type { SelectedTaskContext } from "@/hooks/useMenteeChat";
+import type {
+  ActiveWorkspaceThread,
+  SelectedTaskContext,
+} from "@/hooks/useMenteeChat";
 import { getInitials } from "@/components/chat/MentorTabsBar";
 
 interface ConversationMessagesProps {
   currentUserId: string;
-  activeMentor: ChatMentorTabDTO;
+  activeThread: ActiveWorkspaceThread;
   projects: ChatSidebarProjectDTO[];
+  ownerProjects?: ChatOwnerProjectDTO[];
+  mentorProjects?: ChatMentorProjectDTO[];
   selectedContext: SelectedTaskContext | null;
   hasMore: boolean;
   loadingHistory: boolean;
-  isMentorTyping: boolean;
+  isPeerTyping: boolean;
   chatError: string | null;
   onClearContext: () => void;
   onLoadOlder: () => void;
@@ -65,12 +71,14 @@ function isSameCalendarDay(aIso: string, bIso: string): boolean {
 
 export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
   currentUserId,
-  activeMentor,
+  activeThread,
   projects,
+  ownerProjects = [],
+  mentorProjects = [],
   selectedContext,
   hasMore,
   loadingHistory,
-  isMentorTyping,
+  isPeerTyping,
   chatError,
   onClearContext,
   onLoadOlder,
@@ -80,7 +88,7 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
   const prevScrollHeightRef = useRef<number>(0);
   const prevFirstMsgIdRef = useRef<string | undefined>(undefined);
   const prevLastMsgIdRef = useRef<string | undefined>(undefined);
-  const prevMentorIdRef = useRef<string>(activeMentor.id);
+  const prevTabKeyRef = useRef<string>(activeThread.tabKey);
 
   const taskLookup = useMemo(() => {
     const map = new Map<string, { projectName: string; taskTitle: string }>();
@@ -89,28 +97,42 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
         map.set(t.id, { projectName: p.name, taskTitle: t.title });
       }
     }
+    for (const p of mentorProjects) {
+      for (const t of p.tasks) {
+        map.set(t.id, { projectName: p.name, taskTitle: t.title });
+      }
+    }
     return map;
-  }, [projects]);
+  }, [projects, mentorProjects]);
 
   const projectLookup = useMemo(() => {
     const map = new Map<string, string>();
-    for (const p of projects) {
-      map.set(p.id, p.name);
+    for (const p of projects) map.set(p.id, p.name);
+    for (const p of ownerProjects) map.set(p.id, p.name);
+    for (const p of mentorProjects) map.set(p.id, p.name);
+    if (activeThread.projectId && activeThread.projectName) {
+      map.set(activeThread.projectId, activeThread.projectName);
     }
     return map;
-  }, [projects]);
+  }, [
+    projects,
+    ownerProjects,
+    mentorProjects,
+    activeThread.projectId,
+    activeThread.projectName,
+  ]);
 
   // Preserve scroll offset when prepending older messages; scroll to bottom on new messages/tab switch
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 
-    const msgs = activeMentor.messages;
+    const msgs = activeThread.messages;
     const firstId = msgs[0]?.id;
     const lastId = msgs[msgs.length - 1]?.id;
-    const mentorChanged = prevMentorIdRef.current !== activeMentor.id;
+    const threadChanged = prevTabKeyRef.current !== activeThread.tabKey;
 
-    if (mentorChanged) {
+    if (threadChanged) {
       container.scrollTop = container.scrollHeight;
     } else if (
       prevFirstMsgIdRef.current &&
@@ -118,34 +140,41 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
       firstId !== prevFirstMsgIdRef.current &&
       lastId === prevLastMsgIdRef.current
     ) {
-      // Older page prepended
       const heightDiff = container.scrollHeight - prevScrollHeightRef.current;
       container.scrollTop += Math.max(0, heightDiff);
     } else if (lastId !== prevLastMsgIdRef.current) {
       container.scrollTop = container.scrollHeight;
     }
 
-    prevMentorIdRef.current = activeMentor.id;
+    prevTabKeyRef.current = activeThread.tabKey;
     prevFirstMsgIdRef.current = firstId;
     prevLastMsgIdRef.current = lastId;
     prevScrollHeightRef.current = container.scrollHeight;
-  }, [activeMentor.id, activeMentor.messages]);
+  }, [activeThread.tabKey, activeThread.messages]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
-    if (isMentorTyping && container) {
+    if (isPeerTyping && container) {
       container.scrollTop = container.scrollHeight;
     }
-  }, [isMentorTyping]);
+  }, [isPeerTyping]);
 
-  const mentorInitials = getInitials(activeMentor.name);
+  const peerInitials = getInitials(activeThread.name);
 
   const activeBannerTitle = selectedContext
     ? selectedContext.projectName
+    : activeThread.scope === "PROJECT_OWNER"
+    ? `${activeThread.projectName ?? "Project"} · Owner Chat`
+    : activeThread.projectName
+    ? `${activeThread.projectName} · Mentorship`
     : "General Mentorship Conversation";
 
   const activeBannerSubtitle = selectedContext
     ? `${selectedContext.projectName}  /  ${selectedContext.taskTitle}`
+    : activeThread.scope === "PROJECT_OWNER"
+    ? `Project-scoped conversation with ${activeThread.name} (${activeThread.roleLabel})`
+    : activeThread.projectName
+    ? `Project conversation under ${activeThread.projectName}`
     : "General chat — no specific project or task context attached";
 
   return (
@@ -153,7 +182,7 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
       ref={scrollContainerRef}
       className="flex-1 bg-[#09090b] overflow-y-auto p-[24px] flex flex-col gap-[18px]"
     >
-      {/* Conversation context banner (Figma 49:110) */}
+      {/* Conversation context banner */}
       <div className="bg-[#15131c] border border-[#332a43] rounded-[9px] p-[12px] flex items-center justify-between gap-3 max-w-[700px] shrink-0">
         <div className="flex items-center gap-[10px] min-w-0">
           <div className="size-[30px] rounded-[7px] bg-[#29213a] flex items-center justify-center text-[#c4b5fd] shrink-0">
@@ -224,24 +253,26 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
       )}
 
       {/* Empty conversation state */}
-      {activeMentor.messages.length === 0 ? (
+      {activeThread.messages.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center text-center py-10 space-y-2">
           <div className="size-10 rounded-full bg-[#211b31] border border-[#44335e] flex items-center justify-center text-[#c4b5fd]">
             <MessageSquareText size={18} />
           </div>
           <p className="text-[13px] font-medium text-[#f4f4f5]">
-            Start a conversation with {activeMentor.name}
+            Start a conversation with {activeThread.name}
           </p>
           <p className="text-[11px] text-[#71717a] max-w-md">
             {selectedContext
               ? `Your next message will reference "${selectedContext.taskTitle}" in ${selectedContext.projectName}.`
+              : activeThread.projectName
+              ? `Send a message below in ${activeThread.projectName}.`
               : "Send a general message below or pick an open task in the sidebar to attach project context."}
           </p>
         </div>
       ) : (
         <div className="flex flex-col gap-[18px]">
-          {activeMentor.messages.map((msg: ChatMessageDTO, index: number) => {
-            const prevMsg = index > 0 ? activeMentor.messages[index - 1] : null;
+          {activeThread.messages.map((msg: ChatMessageDTO, index: number) => {
+            const prevMsg = index > 0 ? activeThread.messages[index - 1] : null;
             const showDateDivider =
               !prevMsg || !isSameCalendarDay(prevMsg.createdAt, msg.createdAt);
 
@@ -249,7 +280,10 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
             const contextMeta = msg.taskId
               ? taskLookup.get(msg.taskId)
               : msg.projectId
-              ? { projectName: projectLookup.get(msg.projectId) ?? "Project", taskTitle: "" }
+              ? {
+                  projectName: projectLookup.get(msg.projectId) ?? "Project",
+                  taskTitle: "",
+                }
               : null;
 
             return (
@@ -285,16 +319,16 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
                   </div>
                 ) : (
                   <div className="flex items-center gap-[10px] justify-start">
-                    {activeMentor.image ? (
+                    {activeThread.image ? (
                       <img
-                        src={activeMentor.image}
-                        alt={activeMentor.name}
+                        src={activeThread.image}
+                        alt={activeThread.name}
                         className="size-[28px] rounded-full object-cover shrink-0 border border-[#29292f]"
                       />
                     ) : (
                       <div className="size-[28px] rounded-full bg-[#29243c] flex items-center justify-center shrink-0">
                         <span className="text-[9px] font-semibold text-[#ddd6fe]">
-                          {mentorInitials}
+                          {peerInitials}
                         </span>
                       </div>
                     )}
@@ -319,15 +353,15 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
             );
           })}
 
-          {isMentorTyping && (
+          {isPeerTyping && (
             <div className="flex items-center gap-[10px]">
               <div className="size-[28px] rounded-full bg-[#29243c] flex items-center justify-center shrink-0">
                 <span className="text-[9px] font-semibold text-[#ddd6fe]">
-                  {mentorInitials}
+                  {peerInitials}
                 </span>
               </div>
               <div className="bg-[#202024] border border-[#29292f] rounded-[12px] px-3 py-2 text-[11px] text-[#a1a1aa] italic">
-                {activeMentor.name} is typing...
+                {activeThread.name} is typing...
               </div>
             </div>
           )}

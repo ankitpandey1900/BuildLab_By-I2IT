@@ -55,6 +55,7 @@ model Project {
   verifiedContributions VerifiedContribution[]
   supportApplication    SupportApplication?
   chatMessages  ChatMessage[]
+  conversations Conversation[]
 
   @@index([ownerId, status])
 }
@@ -282,18 +283,23 @@ model Conversation {
   id            String        @id @default(cuid())
   mentorId      String
   menteeId      String
+  projectId     String?
+  scope         String        @default("MENTEE_MENTOR")
+  scopeKey      String?       @unique
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
   lastMessageAt DateTime?
 
-  mentor User @relation("MentorConversations", fields: [mentorId], references: [id], onDelete: Cascade)
-  mentee User @relation("MenteeConversations", fields: [menteeId], references: [id], onDelete: Cascade)
+  mentor  User     @relation("MentorConversations", fields: [mentorId], references: [id], onDelete: Cascade)
+  mentee  User     @relation("MenteeConversations", fields: [menteeId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
   messages ChatMessage[]
 
-  @@unique([mentorId, menteeId])
+  @@unique([scope, projectId, mentorId, menteeId])
   @@index([menteeId, lastMessageAt])
   @@index([mentorId, lastMessageAt])
+  @@index([projectId, lastMessageAt])
 }
 
 model ChatMessage {

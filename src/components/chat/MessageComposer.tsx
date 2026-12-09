@@ -122,7 +122,7 @@ export const MessageComposer: React.FC<MessageComposerProps> = ({
           disabled={disabled}
           placeholder={
             disabled
-              ? "Chat composer disabled while offline or without an active shared task"
+              ? "Chat composer disabled while offline or unavailable"
               : placeholder
           }
           className="w-full resize-none bg-transparent text-[12px] text-[#f4f4f5] placeholder:text-[#a1a1aa] outline-none disabled:opacity-50"

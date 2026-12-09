@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 export default async function ChatPage({
   searchParams,
 }: {
-  searchParams: Promise<{ mentor?: string }>;
+  searchParams: Promise<{ mentor?: string; scope?: string; projectId?: string }>;
 }) {
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session?.user?.id) {
@@ -20,6 +20,12 @@ export default async function ChatPage({
 
   const resolvedSearchParams = await searchParams;
   const initialMentorId = resolvedSearchParams.mentor?.trim() || null;
+  const initialProjectId = resolvedSearchParams.projectId?.trim() || null;
+  const rawScope = resolvedSearchParams.scope?.trim().toLowerCase();
+  const initialWorkspaceMode =
+    rawScope === "owner" || rawScope === "mentor" || rawScope === "mentee" || rawScope === "direct"
+      ? rawScope
+      : null;
 
   const [dbUser, rawNotifications] = await Promise.all([
     prisma.user.findUnique({
@@ -103,6 +109,8 @@ export default async function ChatPage({
       currentUser={profile}
       initialNotifications={notifications}
       initialMentorId={initialMentorId}
+      initialProjectId={initialProjectId}
+      initialWorkspaceMode={initialWorkspaceMode}
     />
   );
 }

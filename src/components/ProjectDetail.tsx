@@ -484,6 +484,18 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
               </a>
             )}
 
+            {isOwner && (
+              <button
+                type="button"
+                className="btn btn-secondary text-xs flex items-center gap-1.5 cursor-pointer text-indigo-400 hover:text-indigo-300"
+                onClick={() => onOpenMentorChat?.(project)}
+                title="Open project owner chat with team members"
+              >
+                <MessageSquare size={13} />
+                <span>Owner Chat</span>
+              </button>
+            )}
+
             {isMaintainer && (
               <>
                 <button

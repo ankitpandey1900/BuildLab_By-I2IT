@@ -1,6 +1,11 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/lib/errors";
+import {
+  CHAT_SCOPES,
+  ChatScope,
+  OPEN_TASK_STATUSES,
+} from "@/lib/services/chat-types";
 
 export function isMissingChatSchemaError(error: unknown): boolean {
   return (
@@ -9,12 +14,37 @@ export function isMissingChatSchemaError(error: unknown): boolean {
   );
 }
 
+export function normalizeChatScope(scope: string | null | undefined): ChatScope {
+  if (scope && (CHAT_SCOPES as readonly string[]).includes(scope)) {
+    return scope as ChatScope;
+  }
+  return "MENTEE_MENTOR";
+}
+
+export function buildConversationScopeKey(
+  scope: ChatScope,
+  projectId: string | null,
+  primaryUserId: string,
+  secondaryUserId: string
+): string {
+  return `${scope}:${projectId ?? "global"}:${primaryUserId}:${secondaryUserId}`;
+}
+
 export interface AuthorizedConversation {
   id: string;
   menteeId: string;
   mentorId: string;
+  projectId: string | null;
+  scope: ChatScope;
   lastMessageAt: Date | null;
   callerRole: "mentee" | "mentor";
+}
+
+export interface ResolvedConversationTarget {
+  scope: ChatScope;
+  projectId: string | null;
+  mentorId: string; // Mentor or Project Owner (primary role holder)
+  menteeId: string; // Mentee, Assignee, or Project Member
 }
 
 /**
@@ -39,7 +69,7 @@ export async function verifyOpenSharedTaskEligibility(
       where: {
         assigneeId: menteeId,
         mentorId,
-        status: "open",
+        status: { in: [...OPEN_TASK_STATUSES] },
         project: {
           archivedAt: null,
         },
@@ -61,8 +91,135 @@ export async function verifyOpenSharedTaskEligibility(
 }
 
 /**
- * Verifies both conversation membership and live open shared task eligibility.
- * Preserves records if all tasks close, but denies access until a shared task reopens.
+ * Verifies live against PostgreSQL that `ownerId` owns `projectId` (unarchived)
+ * and `memberId` is an accepted member of that project. Independent of task status.
+ */
+export async function verifyProjectOwnerEligibility(
+  ownerId: string,
+  memberId: string,
+  projectId: string
+): Promise<void> {
+  if (!ownerId || !memberId || !projectId) {
+    throw new ForbiddenError("Project owner chat is unavailable.");
+  }
+
+  if (ownerId === memberId) {
+    throw new ForbiddenError("Cannot open a project chat with yourself.");
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: {
+      id: true,
+      ownerId: true,
+      archivedAt: true,
+      members: {
+        where: { userId: memberId },
+        select: { id: true, role: true },
+      },
+    },
+  });
+
+  if (!project) {
+    throw new NotFoundError("Project not found.");
+  }
+
+  if (project.archivedAt !== null) {
+    throw new ForbiddenError("Chat is unavailable for archived projects.");
+  }
+
+  if (project.ownerId !== ownerId) {
+    throw new ForbiddenError(
+      "Only the current project owner can open owner chat for this project."
+    );
+  }
+
+  if (project.members.length === 0) {
+    throw new ForbiddenError("Target user is not a member of this project.");
+  }
+}
+
+/**
+ * Verifies live against PostgreSQL that `mentorId` has at least one OPEN task
+ * in `projectId` (unarchived) and `assigneeId` is assigned to at least one task
+ * in `projectId` (not filtered by shared task).
+ */
+export async function verifyProjectMentorEligibility(
+  mentorId: string,
+  assigneeId: string,
+  projectId: string
+): Promise<void> {
+  if (!mentorId || !assigneeId || !projectId) {
+    throw new ForbiddenError("Project mentor chat is unavailable.");
+  }
+
+  if (mentorId === assigneeId) {
+    throw new ForbiddenError("Cannot open a mentor conversation with yourself.");
+  }
+
+  const project = await prisma.project.findUnique({
+    where: { id: projectId },
+    select: {
+      id: true,
+      archivedAt: true,
+    },
+  });
+
+  if (!project) {
+    throw new NotFoundError("Project not found.");
+  }
+
+  if (project.archivedAt !== null) {
+    throw new ForbiddenError("Chat is unavailable for archived projects.");
+  }
+
+  let openMentoredTask: { id: string } | null = null;
+  let assigneeTask: { id: string } | null = null;
+
+  try {
+    [openMentoredTask, assigneeTask] = await Promise.all([
+      prisma.projectTask.findFirst({
+        where: {
+          projectId,
+          mentorId,
+          status: { in: [...OPEN_TASK_STATUSES] },
+        },
+        select: { id: true },
+      }),
+      prisma.projectTask.findFirst({
+        where: {
+          projectId,
+          assigneeId,
+        },
+        select: { id: true },
+      }),
+    ]);
+  } catch (error) {
+    if (isMissingChatSchemaError(error)) {
+      throw new ForbiddenError(
+        "Chat is unavailable: no open mentored task in this project."
+      );
+    }
+    throw error;
+  }
+
+  if (!openMentoredTask) {
+    throw new ForbiddenError(
+      "Chat is unavailable: mentor has no open task in this project."
+    );
+  }
+
+  if (!assigneeTask) {
+    throw new ForbiddenError(
+      "Target user does not have an assigned task in this project."
+    );
+  }
+}
+
+/**
+ * Verifies both conversation membership and live authorization rules according
+ * to the conversation scope (`MENTEE_MENTOR`, `PROJECT_MENTOR`, `PROJECT_OWNER`).
+ * Records remain preserved when tasks close and restore when reopened.
  */
 export async function authorizeConversationAccess(
   conversationId: string,
@@ -74,6 +231,8 @@ export async function authorizeConversationAccess(
       id: true,
       menteeId: true,
       mentorId: true,
+      projectId: true,
+      scope: true,
       lastMessageAt: true,
     },
   });
@@ -89,16 +248,179 @@ export async function authorizeConversationAccess(
     throw new ForbiddenError("You are not authorized to access this conversation.");
   }
 
-  await verifyOpenSharedTaskEligibility(conversation.menteeId, conversation.mentorId);
+  const scope = normalizeChatScope(conversation.scope);
+
+  if (scope === "PROJECT_OWNER") {
+    if (!conversation.projectId) {
+      throw new ForbiddenError("Invalid project-scoped owner conversation.");
+    }
+    await verifyProjectOwnerEligibility(
+      conversation.mentorId,
+      conversation.menteeId,
+      conversation.projectId
+    );
+  } else if (scope === "PROJECT_MENTOR") {
+    if (!conversation.projectId) {
+      throw new ForbiddenError("Invalid project-scoped mentor conversation.");
+    }
+    await verifyProjectMentorEligibility(
+      conversation.mentorId,
+      conversation.menteeId,
+      conversation.projectId
+    );
+  } else {
+    await verifyOpenSharedTaskEligibility(
+      conversation.menteeId,
+      conversation.mentorId
+    );
+  }
 
   return {
-    ...conversation,
+    id: conversation.id,
+    menteeId: conversation.menteeId,
+    mentorId: conversation.mentorId,
+    projectId: conversation.projectId,
+    scope,
+    lastMessageAt: conversation.lastMessageAt,
     callerRole: isMentee ? "mentee" : "mentor",
   };
 }
 
 /**
- * Resolves and authorizes an open conversation pair from either caller side.
+ * Resolves and authorizes a conversation pair across Owner, Mentor, and Mentee scopes.
+ */
+export async function resolveAndAuthorizeConversationTarget(
+  callerId: string,
+  input: {
+    scope?: ChatScope;
+    projectId?: string;
+    targetUserId?: string;
+    mentorId?: string;
+    menteeId?: string;
+  }
+): Promise<ResolvedConversationTarget> {
+  if (input.scope === "PROJECT_OWNER") {
+    const projectId = input.projectId;
+    if (!projectId) {
+      throw new BadRequestError("projectId is required for owner chat.");
+    }
+
+    const project = await prisma.project.findUnique({
+      where: { id: projectId },
+      select: { id: true, ownerId: true, archivedAt: true },
+    });
+
+    if (!project) {
+      throw new NotFoundError("Project not found.");
+    }
+
+    let ownerId: string;
+    let memberId: string;
+
+    if (callerId === project.ownerId) {
+      ownerId = callerId;
+      memberId = input.targetUserId ?? input.menteeId ?? "";
+      if (!memberId) {
+        throw new BadRequestError("targetUserId is required for owner chat.");
+      }
+    } else {
+      ownerId = project.ownerId;
+      memberId = callerId;
+      const requestedTarget = input.targetUserId ?? input.mentorId;
+      if (requestedTarget && requestedTarget !== project.ownerId) {
+        throw new ForbiddenError(
+          "Only the project owner or target member can access this project chat."
+        );
+      }
+    }
+
+    await verifyProjectOwnerEligibility(ownerId, memberId, projectId);
+    return {
+      scope: "PROJECT_OWNER",
+      projectId,
+      mentorId: ownerId,
+      menteeId: memberId,
+    };
+  }
+
+  if (input.scope === "PROJECT_MENTOR") {
+    const projectId = input.projectId;
+    if (!projectId) {
+      throw new BadRequestError("projectId is required for project mentor chat.");
+    }
+
+    const targetId = input.targetUserId ?? input.menteeId;
+    if (!targetId) {
+      throw new BadRequestError("targetUserId is required for project mentor chat.");
+    }
+
+    if (input.mentorId && input.mentorId !== callerId) {
+      throw new ForbiddenError("You can only open mentor chat as yourself.");
+    }
+
+    const mentorId = callerId;
+    const assigneeId = targetId;
+
+    await verifyProjectMentorEligibility(mentorId, assigneeId, projectId);
+
+    // If a project-scoped mentor conversation already exists, keep using it.
+    // Otherwise, if this mentor & assignee already share an open task in this project,
+    // converge on the unified MENTEE_MENTOR room so both UIs stay in sync in real time.
+    const existingProjectMentor = await prisma.conversation.findFirst({
+      where: {
+        scope: "PROJECT_MENTOR",
+        projectId,
+        mentorId,
+        menteeId: assigneeId,
+      },
+      select: { id: true },
+    });
+
+    if (!existingProjectMentor) {
+      const sharedOpenTaskInProject = await prisma.projectTask.findFirst({
+        where: {
+          projectId,
+          mentorId,
+          assigneeId,
+          status: { in: [...OPEN_TASK_STATUSES] },
+        },
+        select: { id: true },
+      });
+
+      if (sharedOpenTaskInProject) {
+        return {
+          scope: "MENTEE_MENTOR",
+          projectId: null,
+          mentorId,
+          menteeId: assigneeId,
+        };
+      }
+    }
+
+    return {
+      scope: "PROJECT_MENTOR",
+      projectId,
+      mentorId,
+      menteeId: assigneeId,
+    };
+  }
+
+  // Legacy / Mentee-Mentor task-based flow
+  const pair = await resolveAndAuthorizePair(callerId, {
+    mentorId: input.mentorId ?? input.targetUserId,
+    menteeId: input.menteeId,
+  });
+
+  return {
+    scope: "MENTEE_MENTOR",
+    projectId: null,
+    mentorId: pair.mentorId,
+    menteeId: pair.menteeId,
+  };
+}
+
+/**
+ * Resolves and authorizes an open MENTEE_MENTOR pair from either caller side.
  */
 export async function resolveAndAuthorizePair(
   callerId: string,
@@ -127,12 +449,17 @@ export async function resolveAndAuthorizePair(
 
 /**
  * Validates optional projectId and taskId context attached to a chat message.
+ * Enforces strict cross-project isolation for project-scoped conversations.
  */
 export async function validateMessageContext(
   projectId: string | null | undefined,
   taskId: string | null | undefined,
-  menteeId: string,
-  mentorId: string
+  conversation: {
+    scope: ChatScope;
+    projectId: string | null;
+    menteeId: string;
+    mentorId: string;
+  }
 ): Promise<{ projectId: string | null; taskId: string | null }> {
   const normalizedProjectId = projectId ?? null;
   const normalizedTaskId = taskId ?? null;
@@ -146,14 +473,56 @@ export async function validateMessageContext(
     throw new BadRequestError("projectId is required when taskId is supplied.");
   }
 
-  // Task-specific message: task must belong to projectId and link this mentee-mentor pair
+  // Project-scoped conversations: forbid attaching context from another project
+  if (
+    conversation.scope === "PROJECT_OWNER" ||
+    conversation.scope === "PROJECT_MENTOR"
+  ) {
+    if (!conversation.projectId || normalizedProjectId !== conversation.projectId) {
+      throw new ForbiddenError(
+        "Cross-project context is not allowed in a project-scoped conversation."
+      );
+    }
+
+    if (normalizedTaskId) {
+      const taskWhere: Prisma.ProjectTaskWhereInput = {
+        id: normalizedTaskId,
+        projectId: conversation.projectId,
+        project: { archivedAt: null },
+      };
+
+      if (conversation.scope === "PROJECT_MENTOR") {
+        taskWhere.OR = [
+          { assigneeId: conversation.menteeId },
+          { mentorId: conversation.mentorId },
+        ];
+      }
+
+      const matchingTask = await prisma.projectTask.findFirst({
+        where: taskWhere,
+        select: { id: true },
+      });
+
+      if (!matchingTask) {
+        throw new ForbiddenError(
+          "Task context is invalid or does not belong to this project conversation."
+        );
+      }
+
+      return { projectId: normalizedProjectId, taskId: normalizedTaskId };
+    }
+
+    return { projectId: normalizedProjectId, taskId: null };
+  }
+
+  // MENTEE_MENTOR scope: task must link this pair; project must be associated with the pair
   if (normalizedProjectId && normalizedTaskId) {
     const matchingTask = await prisma.projectTask.findFirst({
       where: {
         id: normalizedTaskId,
         projectId: normalizedProjectId,
-        assigneeId: menteeId,
-        mentorId,
+        assigneeId: conversation.menteeId,
+        mentorId: conversation.mentorId,
         project: {
           archivedAt: null,
         },
@@ -170,7 +539,6 @@ export async function validateMessageContext(
     return { projectId: normalizedProjectId, taskId: normalizedTaskId };
   }
 
-  // Project-specific message: project must be active and associated with the pair
   const matchingProject = await prisma.project.findFirst({
     where: {
       id: normalizedProjectId!,
@@ -179,9 +547,9 @@ export async function validateMessageContext(
         {
           tasks: {
             some: {
-              assigneeId: menteeId,
-              mentorId,
-              status: "open",
+              assigneeId: conversation.menteeId,
+              mentorId: conversation.mentorId,
+              status: { in: [...OPEN_TASK_STATUSES] },
             },
           },
         },
@@ -189,14 +557,14 @@ export async function validateMessageContext(
           AND: [
             {
               OR: [
-                { ownerId: menteeId },
-                { members: { some: { userId: menteeId } } },
+                { ownerId: conversation.menteeId },
+                { members: { some: { userId: conversation.menteeId } } },
               ],
             },
             {
               OR: [
-                { ownerId: mentorId },
-                { members: { some: { userId: mentorId } } },
+                { ownerId: conversation.mentorId },
+                { members: { some: { userId: conversation.mentorId } } },
               ],
             },
           ],

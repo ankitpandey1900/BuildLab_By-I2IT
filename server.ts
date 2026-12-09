@@ -1,17 +1,16 @@
 import { createServer } from "node:http";
-import next from "next";
 import { parse } from "node:url";
+import nextEnv from "@next/env";
+import next from "next";
 
-// Ensure .env is loaded before importing server modules in custom server mode
-if (typeof process.loadEnvFile === "function") {
-  try {
-    process.loadEnvFile(".env");
-  } catch {
-    // Ignore if .env is absent and env vars are provided externally
-  }
+const { loadEnvConfig } = nextEnv;
+
+if (process.argv.includes("--prod")) {
+  (process.env as Record<string, string>).NODE_ENV = "production";
 }
 
-const { initChatSocketServer } = await import("./src/lib/services/chat-socket.service");
+// Load .env / .env.local identically to Next.js before bootstrapping
+loadEnvConfig(process.cwd());
 
 const dev = process.env.NODE_ENV !== "production";
 const hostname = process.env.HOSTNAME || "localhost";
@@ -22,6 +21,8 @@ const handle = app.getRequestHandler();
 
 async function bootstrap() {
   await app.prepare();
+  const upgradeHandler = app.getUpgradeHandler();
+  const { initChatSocketServer } = await import("./src/lib/services/chat-socket.service");
 
   const httpServer = createServer((req, res) => {
     // Allow Socket.IO to handle its own transport polling/upgrade requests
@@ -35,8 +36,18 @@ async function bootstrap() {
 
   initChatSocketServer(httpServer);
 
+  // Preserve Next.js HMR / dev WebSocket upgrades alongside Socket.IO
+  httpServer.on("upgrade", (req, socket, head) => {
+    if (req.url?.startsWith("/socket.io")) {
+      return;
+    }
+    void upgradeHandler(req, socket, head);
+  });
+
   httpServer.listen(port, hostname, () => {
-    console.info(`BuildLab server + Socket.IO ready on http://${hostname}:${port}`);
+    console.info(
+      `BuildLab server + Socket.IO ready on http://${hostname}:${port} (${dev ? "dev" : "prod"})`
+    );
   });
 }
 

@@ -137,9 +137,10 @@ export const Header: React.FC<HeaderProps> = ({
           {!isGuest && (
             <Link
               href="/chat"
+              title="Open Owner, Mentor & Mentee Chat"
               className={`nav-link-btn cursor-pointer ${currentTab === 'chat' ? 'active' : ''}`}
             >
-              <MessageSquare size={13} /> Mentor Chat
+              <MessageSquare size={13} /> Chat
             </Link>
           )}
           {canAccessAdminDesk && (
@@ -393,7 +394,7 @@ export const Header: React.FC<HeaderProps> = ({
                   }`}
                 >
                   <MessageSquare size={17} aria-hidden="true" />
-                  Mentor Chat
+                  Chat
                 </Link>
               )}
               {!isGuest && (
