@@ -53,27 +53,33 @@ function toConversationRecord(row: {
  * Finds or creates the single unique Conversation for an authorized participant pair
  * and optional project scope. Handles concurrent creation safely via scopeKey P2002 recovery.
  */
-export async function openOrCreateScopedConversation(input: {
-  scope: ChatScope;
-  projectId: string | null;
-  mentorId: string;
-  menteeId: string;
-}): Promise<ConversationRecord> {
-  if (input.scope === "PROJECT_OWNER") {
-    await verifyProjectOwnerEligibility(
-      input.mentorId,
-      input.menteeId,
-      input.projectId ?? ""
-    );
-  } else if (input.scope === "PROJECT_MENTOR") {
-    await verifyProjectMentorEligibility(
-      input.mentorId,
-      input.menteeId,
-      input.projectId ?? ""
-    );
-  } else {
-    await verifyOpenSharedTaskEligibility(input.menteeId, input.mentorId);
-  }
+export async function openOrCreateScopedConversation(
+  input: {
+    scope: ChatScope;
+    projectId: string | null;
+    mentorId: string;
+    menteeId: string;
+  },
+  options?: { skipEligibilityCheck?: boolean }
+): Promise<ConversationRecord> {
+  const verifyEligibility = async () => {
+    if (options?.skipEligibilityCheck) return;
+    if (input.scope === "PROJECT_OWNER") {
+      await verifyProjectOwnerEligibility(
+        input.mentorId,
+        input.menteeId,
+        input.projectId ?? ""
+      );
+    } else if (input.scope === "PROJECT_MENTOR") {
+      await verifyProjectMentorEligibility(
+        input.mentorId,
+        input.menteeId,
+        input.projectId ?? ""
+      );
+    } else {
+      await verifyOpenSharedTaskEligibility(input.menteeId, input.mentorId);
+    }
+  };
 
   const normalizedProjectId = input.scope === "MENTEE_MENTOR" ? null : input.projectId;
   const scopeKey = buildConversationScopeKey(
@@ -83,24 +89,34 @@ export async function openOrCreateScopedConversation(input: {
     input.menteeId
   );
 
-  // Check existing first (also covers legacy rows where scopeKey was null)
-  const existing = await prisma.conversation.findFirst({
-    where: {
-      OR: [
-        { scopeKey },
-        {
-          scope: input.scope,
-          projectId: normalizedProjectId,
-          mentorId: input.mentorId,
-          menteeId: input.menteeId,
-        },
-      ],
-    },
-    select: conversationSelect,
-  });
+  // Run eligibility check and existing-conversation lookup concurrently
+  const [eligibilityResult, existingResult] = await Promise.allSettled([
+    verifyEligibility(),
+    prisma.conversation.findFirst({
+      where: {
+        OR: [
+          { scopeKey },
+          {
+            scope: input.scope,
+            projectId: normalizedProjectId,
+            mentorId: input.mentorId,
+            menteeId: input.menteeId,
+          },
+        ],
+      },
+      select: conversationSelect,
+    }),
+  ]);
 
-  if (existing) {
-    return toConversationRecord(existing);
+  if (eligibilityResult.status === "rejected") {
+    throw eligibilityResult.reason;
+  }
+  if (existingResult.status === "rejected") {
+    throw existingResult.reason;
+  }
+
+  if (existingResult.value) {
+    return toConversationRecord(existingResult.value);
   }
 
   try {

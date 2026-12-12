@@ -34,7 +34,7 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
         <div className="w-full max-w-md p-6 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-default)] shadow-2xl space-y-4 text-center">
-          <div className="w-12 h-12 mx-auto rounded-full bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
+          <div className="w-12 h-12 mx-auto rounded-full bg-[var(--accent-primary-subtle)] text-[var(--accent-primary)] flex items-center justify-center">
             <MessageSquare size={24} />
           </div>
           <h3 className="font-bold text-base text-[var(--text-pure)]">
@@ -105,12 +105,12 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-6xl rounded-2xl bg-[#09090b] border border-[#29292f] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-6xl rounded-[var(--radius-lg)] bg-[var(--bg-canvas)] border border-[var(--border-default)] shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-4 py-2.5 bg-[#111114] border-b border-[#29292f] flex items-center justify-between gap-3">
-          <span className="text-xs font-medium text-[#a1a1aa] truncate">
-            {project.name} · {isProjectOwner ? "Owner Chat" : "Mentor Chat"}
+        <div className="px-4 py-2.5 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
+          <span className="text-xs font-medium text-[var(--text-secondary)] truncate">
+            {project.name} · {isProjectOwner ? "Owner Chat" : "Project Chat"}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <Link
@@ -120,24 +120,25 @@ export const MentorChatModal: React.FC<MentorChatModalProps> = ({
                   : `/chat?projectId=${encodeURIComponent(project.id)}`
               }
               onClick={onClose}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#18181b] border border-[#29292f] text-[11px] text-[#c4b5fd] hover:border-[#514166]"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] text-xs font-medium text-[var(--text-primary)] hover:border-[var(--border-hover)] transition-colors"
             >
               <span>Full workspace</span>
-              <ExternalLink size={11} />
+              <ExternalLink size={12} strokeWidth={1.5} />
             </Link>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close chat"
-              className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-[#f4f4f5] hover:bg-[#18181b] cursor-pointer"
+              className="p-1.5 rounded-[var(--radius-sm)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition-colors cursor-pointer"
             >
-              <X size={16} />
+              <X size={16} strokeWidth={1.5} />
             </button>
           </div>
         </div>
 
         <MenteeChatWorkspace
           embedded
+          currentUserId={currentUser.id}
           initialProjectId={project.id}
           initialWorkspaceMode={isProjectOwner ? "owner" : undefined}
         />

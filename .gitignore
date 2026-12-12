@@ -71,6 +71,7 @@ coverage/
 # AI Agent skills & local assistant tooling
 .agents/
 skills-lock.json
+AGENTS.md
 
 
 # Demo login

@@ -26,7 +26,11 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const mentorParam = searchParams.get("mentor")?.trim() || null;
 
-    const data = await getInitialChatPayload(session.user.id, mentorParam);
+    const data = await getInitialChatPayload(session.user.id, mentorParam, {
+      id: session.user.id,
+      name: session.user.name,
+      image: session.user.image ?? null,
+    });
 
     return NextResponse.json({
       success: true,

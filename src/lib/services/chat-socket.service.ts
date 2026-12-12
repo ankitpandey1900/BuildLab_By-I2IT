@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from "node:http";
 import { Server as SocketIOServer, type Socket } from "socket.io";
+import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
 import { ApiError, BadRequestError } from "@/lib/errors";
 import { assertRateLimit } from "@/lib/rate-limit";
@@ -53,6 +54,43 @@ export function isUserOnline(userId: string): boolean {
 
 function getRoomName(conversationId: string): string {
   return `conversation:${conversationId}`;
+}
+
+function getUserRoomName(userId: string): string {
+  return `user:${userId}`;
+}
+
+async function broadcastPresenceToPeers(
+  io: SocketIOServer,
+  userId: string,
+  isOnline: boolean
+): Promise<void> {
+  const onlineMap = getOnlineUsersMap();
+  try {
+    const conversations = await prisma.conversation.findMany({
+      where: {
+        OR: [{ mentorId: userId }, { menteeId: userId }],
+      },
+      select: {
+        mentorId: true,
+        menteeId: true,
+      },
+    });
+
+    const peerRooms = new Set<string>();
+    for (const conv of conversations) {
+      const peerId = conv.mentorId === userId ? conv.menteeId : conv.mentorId;
+      if (peerId !== userId && onlineMap.has(peerId)) {
+        peerRooms.add(getUserRoomName(peerId));
+      }
+    }
+
+    if (peerRooms.size > 0) {
+      io.to(Array.from(peerRooms)).emit("user:presence", { userId, isOnline });
+    }
+  } catch (error) {
+    console.error("Failed to broadcast scoped presence:", error);
+  }
 }
 
 function formatSocketError(error: unknown): { message: string; statusCode: number } {
@@ -128,7 +166,9 @@ async function handleConversationOpen(
       user.id,
       parsed.data
     );
-    const conversation = await openOrCreateScopedConversation(target);
+    const conversation = await openOrCreateScopedConversation(target, {
+      skipEligibilityCheck: true,
+    });
 
     await socket.join(getRoomName(conversation.id));
 
@@ -165,8 +205,13 @@ async function handleMessageSend(
     const room = getRoomName(result.conversationId);
     await socket.join(room);
 
-    // Broadcast strictly after DB commit
-    io.to(room).emit("message:received", result.message);
+    // Broadcast strictly after DB commit to conversation room + participant user rooms
+    // (Socket.IO deduplicates sockets present in multiple target rooms)
+    io.to([
+      room,
+      getUserRoomName(result.recipientId),
+      getUserRoomName(user.id),
+    ]).emit("message:received", result.message);
 
     if (typeof ack === "function") {
       ack({ ok: true, data: { message: result.message } });
@@ -216,10 +261,11 @@ async function handleTypingIndicator(
     assertRateLimit(`chat:typing:${user.id}`, 60, 60 * 1000);
 
     const { conversationId } = parsed.data;
-    await authorizeConversationAccess(conversationId, user.id);
-
     const room = getRoomName(conversationId);
-    await socket.join(room);
+    if (!socket.rooms.has(room)) {
+      await authorizeConversationAccess(conversationId, user.id);
+      await socket.join(room);
+    }
 
     // Ephemeral typing event: never persisted to PostgreSQL
     socket.to(room).emit("user:typing", {
@@ -278,6 +324,8 @@ export function initChatSocketServer(httpServer: HttpServer): SocketIOServer {
 
   io.on("connection", (socket) => {
     const user = getSocketUser(socket);
+    void socket.join(getUserRoomName(user.id));
+
     const onlineMap = getOnlineUsersMap();
     const userSockets = onlineMap.get(user.id) ?? new Set<string>();
     const wasOffline = userSockets.size === 0;
@@ -285,7 +333,7 @@ export function initChatSocketServer(httpServer: HttpServer): SocketIOServer {
     onlineMap.set(user.id, userSockets);
 
     if (wasOffline) {
-      io.emit("user:presence", { userId: user.id, isOnline: true });
+      void broadcastPresenceToPeers(io, user.id, true);
     }
 
     socket.on("conversation:open", (payload, ack) => {
@@ -314,7 +362,7 @@ export function initChatSocketServer(httpServer: HttpServer): SocketIOServer {
       sockets.delete(socket.id);
       if (sockets.size === 0) {
         onlineMap.delete(user.id);
-        io.emit("user:presence", { userId: user.id, isOnline: false });
+        void broadcastPresenceToPeers(io, user.id, false);
       }
     });
   });

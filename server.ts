@@ -1,5 +1,4 @@
 import { createServer } from "node:http";
-import { parse } from "node:url";
 import nextEnv from "@next/env";
 import next from "next";
 
@@ -30,8 +29,10 @@ async function bootstrap() {
       return;
     }
 
-    const parsedUrl = parse(req.url || "/", true);
-    void handle(req, res, parsedUrl);
+    if (!req.url) {
+      req.url = "/";
+    }
+    void handle(req, res);
   });
 
   initChatSocketServer(httpServer);

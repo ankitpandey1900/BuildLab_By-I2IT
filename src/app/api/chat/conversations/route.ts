@@ -43,7 +43,9 @@ export async function POST(request: Request) {
       session.user.id,
       parsed.data
     );
-    const conversation = await openOrCreateScopedConversation(target);
+    const conversation = await openOrCreateScopedConversation(target, {
+      skipEligibilityCheck: true,
+    });
 
     return NextResponse.json({
       success: true,

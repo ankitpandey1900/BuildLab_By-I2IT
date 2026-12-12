@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import { BadRequestError } from "@/lib/errors";
+import { BadRequestError, ForbiddenError, NotFoundError } from "@/lib/errors";
 import { assertRateLimit } from "@/lib/rate-limit";
 import {
   authorizeConversationAccess,
+  normalizeChatScope,
   validateMessageContext,
+  verifyAuthorizedConversationScope,
 } from "@/lib/services/chat-authorization.service";
 import {
   ChatMessageDTO,
@@ -14,6 +17,7 @@ import {
 export interface SendMessageResult {
   message: ChatMessageDTO;
   conversationId: string;
+  recipientId: string;
 }
 
 export interface ReadReceiptResult {
@@ -24,9 +28,28 @@ export interface ReadReceiptResult {
   messageIds?: string[];
 }
 
+interface SingleQuerySendRow {
+  mentorId: string;
+  menteeId: string;
+  convProjectId: string | null;
+  normScope: string;
+  isParticipant: boolean;
+  scopeOk: boolean;
+  contextOk: boolean;
+  msgId: string | null;
+  msgConversationId: string | null;
+  msgSenderId: string | null;
+  msgContent: string | null;
+  msgType: string | null;
+  msgProjectId: string | null;
+  msgTaskId: string | null;
+  msgReadAt: Date | null;
+  msgCreatedAt: Date | null;
+}
+
 /**
- * Validates, authorizes, persists a chat message inside a DB transaction, and
- * updates the parent conversation's lastMessageAt timestamp.
+ * Validates, authorizes (live against PostgreSQL), persists a chat message,
+ * and updates Conversation.lastMessageAt in a single atomic SQL round-trip.
  */
 export async function sendChatMessage(
   senderId: string,
@@ -47,58 +70,254 @@ export async function sendChatMessage(
   );
 
   const { conversationId, content, type, projectId, taskId } = parsed.data;
+  const normalizedProjectId = projectId ?? null;
+  const normalizedTaskId = taskId ?? null;
 
-  const conversation = await authorizeConversationAccess(conversationId, senderId);
-  const context = await validateMessageContext(
-    projectId,
-    taskId,
-    conversation
-  );
+  if (!normalizedProjectId && normalizedTaskId) {
+    throw new BadRequestError("projectId is required when taskId is supplied.");
+  }
 
-  const savedMessage = await prisma.$transaction(async (tx) => {
-    const created = await tx.chatMessage.create({
-      data: {
-        conversationId,
-        senderId,
-        content,
-        type,
-        projectId: context.projectId,
-        taskId: context.taskId,
-      },
-      select: {
-        id: true,
-        conversationId: true,
-        senderId: true,
-        content: true,
-        type: true,
-        projectId: true,
-        taskId: true,
-        readAt: true,
-        createdAt: true,
-      },
+  const messageId = randomUUID();
+  const now = new Date();
+
+  const rows = await prisma.$queryRaw<SingleQuerySendRow[]>`
+    WITH conv AS (
+      SELECT
+        c."id",
+        c."menteeId",
+        c."mentorId",
+        c."projectId",
+        CASE
+          WHEN c."scope" IN ('MENTEE_MENTOR', 'PROJECT_MENTOR', 'PROJECT_OWNER') THEN c."scope"
+          ELSE 'MENTEE_MENTOR'
+        END AS "normScope"
+      FROM "Conversation" c
+      WHERE c."id" = ${conversationId}
+      LIMIT 1
+    ),
+    auth_eval AS (
+      SELECT
+        c."id",
+        c."menteeId",
+        c."mentorId",
+        c."projectId" AS "convProjectId",
+        c."normScope",
+        (c."menteeId" = ${senderId} OR c."mentorId" = ${senderId}) AS "isParticipant",
+        CASE
+          WHEN c."normScope" = 'PROJECT_OWNER' THEN
+            c."projectId" IS NOT NULL
+            AND c."mentorId" <> c."menteeId"
+            AND EXISTS (
+              SELECT 1
+              FROM "Project" p
+              INNER JOIN "ProjectMember" pm
+                ON pm."projectId" = p."id" AND pm."userId" = c."menteeId"
+              WHERE p."id" = c."projectId"
+                AND p."archivedAt" IS NULL
+                AND p."ownerId" = c."mentorId"
+            )
+          WHEN c."normScope" = 'PROJECT_MENTOR' THEN
+            c."projectId" IS NOT NULL
+            AND c."mentorId" <> c."menteeId"
+            AND EXISTS (
+              SELECT 1 FROM "Project" p
+              WHERE p."id" = c."projectId" AND p."archivedAt" IS NULL
+            )
+            AND EXISTS (
+              SELECT 1 FROM "ProjectTask" t1
+              WHERE t1."projectId" = c."projectId"
+                AND t1."mentorId" = c."mentorId"
+                AND t1."status" IN ('open', 'in_progress')
+            )
+            AND EXISTS (
+              SELECT 1 FROM "ProjectTask" t2
+              WHERE t2."projectId" = c."projectId"
+                AND t2."assigneeId" = c."menteeId"
+            )
+          ELSE
+            c."mentorId" <> c."menteeId"
+            AND EXISTS (
+              SELECT 1
+              FROM "ProjectTask" t
+              INNER JOIN "Project" p ON p."id" = t."projectId"
+              WHERE t."assigneeId" = c."menteeId"
+                AND t."mentorId" = c."mentorId"
+                AND t."status" IN ('open', 'in_progress')
+                AND p."archivedAt" IS NULL
+            )
+        END AS "scopeOk",
+        CASE
+          WHEN ${normalizedProjectId}::text IS NULL AND ${normalizedTaskId}::text IS NULL THEN TRUE
+          WHEN c."normScope" IN ('PROJECT_OWNER', 'PROJECT_MENTOR') THEN
+            c."projectId" IS NOT NULL
+            AND ${normalizedProjectId}::text = c."projectId"
+            AND (
+              ${normalizedTaskId}::text IS NULL
+              OR EXISTS (
+                SELECT 1
+                FROM "ProjectTask" pt
+                INNER JOIN "Project" p ON p."id" = pt."projectId"
+                WHERE pt."id" = ${normalizedTaskId}::text
+                  AND pt."projectId" = c."projectId"
+                  AND p."archivedAt" IS NULL
+                  AND (
+                    c."normScope" <> 'PROJECT_MENTOR'
+                    OR pt."assigneeId" = c."menteeId"
+                    OR pt."mentorId" = c."mentorId"
+                  )
+              )
+            )
+          WHEN ${normalizedTaskId}::text IS NOT NULL THEN
+            EXISTS (
+              SELECT 1
+              FROM "ProjectTask" pt
+              INNER JOIN "Project" p ON p."id" = pt."projectId"
+              WHERE pt."id" = ${normalizedTaskId}::text
+                AND pt."projectId" = ${normalizedProjectId}::text
+                AND pt."assigneeId" = c."menteeId"
+                AND pt."mentorId" = c."mentorId"
+                AND p."archivedAt" IS NULL
+            )
+          ELSE
+            EXISTS (
+              SELECT 1
+              FROM "Project" p
+              WHERE p."id" = ${normalizedProjectId}::text
+                AND p."archivedAt" IS NULL
+                AND (
+                  EXISTS (
+                    SELECT 1 FROM "ProjectTask" pt
+                    WHERE pt."projectId" = p."id"
+                      AND pt."assigneeId" = c."menteeId"
+                      AND pt."mentorId" = c."mentorId"
+                      AND pt."status" IN ('open', 'in_progress')
+                  )
+                  OR (
+                    (
+                      p."ownerId" = c."menteeId"
+                      OR EXISTS (
+                        SELECT 1 FROM "ProjectMember" pm1
+                        WHERE pm1."projectId" = p."id" AND pm1."userId" = c."menteeId"
+                      )
+                    )
+                    AND (
+                      p."ownerId" = c."mentorId"
+                      OR EXISTS (
+                        SELECT 1 FROM "ProjectMember" pm2
+                        WHERE pm2."projectId" = p."id" AND pm2."userId" = c."mentorId"
+                      )
+                    )
+                  )
+                )
+            )
+        END AS "contextOk"
+      FROM conv c
+    ),
+    ins AS (
+      INSERT INTO "ChatMessage" (
+        "id", "conversationId", "senderId", "content", "type",
+        "projectId", "taskId", "createdAt", "updatedAt"
+      )
+      SELECT
+        ${messageId},
+        ae."id",
+        ${senderId},
+        ${content},
+        ${type},
+        ${normalizedProjectId}::text,
+        ${normalizedTaskId}::text,
+        ${now},
+        ${now}
+      FROM auth_eval ae
+      WHERE ae."isParticipant" AND ae."scopeOk" AND ae."contextOk"
+      RETURNING
+        "id",
+        "conversationId",
+        "senderId",
+        "content",
+        "type",
+        "projectId",
+        "taskId",
+        "readAt",
+        "createdAt"
+    ),
+    upd AS (
+      UPDATE "Conversation" c
+      SET "lastMessageAt" = ${now}, "updatedAt" = ${now}
+      FROM ins
+      WHERE c."id" = ins."conversationId"
+    )
+    SELECT
+      ae."mentorId" AS "mentorId",
+      ae."menteeId" AS "menteeId",
+      ae."convProjectId" AS "convProjectId",
+      ae."normScope" AS "normScope",
+      ae."isParticipant" AS "isParticipant",
+      ae."scopeOk" AS "scopeOk",
+      ae."contextOk" AS "contextOk",
+      ins."id" AS "msgId",
+      ins."conversationId" AS "msgConversationId",
+      ins."senderId" AS "msgSenderId",
+      ins."content" AS "msgContent",
+      ins."type" AS "msgType",
+      ins."projectId" AS "msgProjectId",
+      ins."taskId" AS "msgTaskId",
+      ins."readAt" AS "msgReadAt",
+      ins."createdAt" AS "msgCreatedAt"
+    FROM auth_eval ae
+    LEFT JOIN ins ON TRUE
+  `;
+
+  const row = rows[0];
+  if (!row) {
+    throw new NotFoundError("Conversation not found.");
+  }
+
+  if (!row.isParticipant) {
+    throw new ForbiddenError("You are not authorized to access this conversation.");
+  }
+
+  const scope = normalizeChatScope(row.normScope);
+  if (!row.scopeOk) {
+    await verifyAuthorizedConversationScope({
+      menteeId: row.menteeId,
+      mentorId: row.mentorId,
+      projectId: row.convProjectId,
+      scope,
     });
+    throw new ForbiddenError("Chat is unavailable for this conversation.");
+  }
 
-    await tx.conversation.update({
-      where: { id: conversationId },
-      data: { lastMessageAt: created.createdAt },
-      select: { id: true },
+  if (!row.contextOk) {
+    await validateMessageContext(normalizedProjectId, normalizedTaskId, {
+      menteeId: row.menteeId,
+      mentorId: row.mentorId,
+      projectId: row.convProjectId,
+      scope,
     });
+    throw new ForbiddenError("Invalid message context for this conversation.");
+  }
 
-    return created;
-  });
+  if (!row.msgId || !row.msgCreatedAt) {
+    throw new ForbiddenError("Unable to send message.");
+  }
+
+  const recipientId =
+    senderId === row.mentorId ? row.menteeId : row.mentorId;
 
   return {
     conversationId,
+    recipientId,
     message: {
-      id: savedMessage.id,
-      conversationId: savedMessage.conversationId,
-      senderId: savedMessage.senderId,
-      content: savedMessage.content,
-      type: savedMessage.type,
-      projectId: savedMessage.projectId,
-      taskId: savedMessage.taskId,
-      readAt: savedMessage.readAt ? savedMessage.readAt.toISOString() : null,
-      createdAt: savedMessage.createdAt.toISOString(),
+      id: row.msgId,
+      conversationId: row.msgConversationId ?? conversationId,
+      senderId: row.msgSenderId ?? senderId,
+      content: row.msgContent ?? content,
+      type: row.msgType ?? type,
+      projectId: row.msgProjectId,
+      taskId: row.msgTaskId,
+      readAt: row.msgReadAt ? row.msgReadAt.toISOString() : null,
+      createdAt: row.msgCreatedAt.toISOString(),
     },
   };
 }

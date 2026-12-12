@@ -33,6 +33,26 @@ export interface SelectedTaskContext {
   assigneeId?: string;
 }
 
+export interface ThreadSource {
+  sourceKey: string;
+  id: string;
+  name: string;
+  image: string | null;
+  roleLabel: string;
+  scope: ChatScope;
+  projectId: string | null;
+  projectName: string | null;
+  isOnline: boolean;
+  unreadCount: number;
+  conversation: {
+    id: string;
+    scope?: ChatScope;
+    projectId?: string | null;
+    lastMessageAt: string | null;
+  } | null;
+  messages: ChatMessageDTO[];
+}
+
 export interface ActiveWorkspaceThread {
   tabKey: string;
   id: string; // counterpart userId
@@ -51,6 +71,7 @@ export interface ActiveWorkspaceThread {
     lastMessageAt: string | null;
   } | null;
   messages: ChatMessageDTO[];
+  sources: ThreadSource[];
 }
 
 interface PaginationState {
@@ -60,9 +81,86 @@ interface PaginationState {
 }
 
 interface UseMenteeChatOptions {
+  currentUserId?: string | null;
   initialMentorId?: string | null;
   initialProjectId?: string | null;
   initialWorkspaceMode?: ChatWorkspaceMode | null;
+}
+
+const LOCAL_MESSAGE_LIMIT = 20;
+
+function getChatCacheKey(userId: string): string {
+  return `buildlab_chat_cache_v1:${userId}`;
+}
+
+function trimMessagesForCache(messages: ChatMessageDTO[]): ChatMessageDTO[] {
+  return messages
+    .filter((m) => !m.pending && !m.failed)
+    .slice(-LOCAL_MESSAGE_LIMIT);
+}
+
+function readChatCache(userId: string): InitialChatDataDTO | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(getChatCacheKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as InitialChatDataDTO | null;
+    if (!parsed || parsed.currentUser?.id !== userId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeChatCache(userId: string, data: InitialChatDataDTO): void {
+  if (typeof window === "undefined") return;
+  try {
+    const compacted: InitialChatDataDTO = {
+      ...data,
+      mentors: data.mentors.map((m) => ({
+        ...m,
+        messages: trimMessagesForCache(m.messages),
+      })),
+      ownerProjects: data.ownerProjects.map((p) => ({
+        ...p,
+        members: p.members.map((member) => ({
+          ...member,
+          messages: trimMessagesForCache(member.messages),
+        })),
+      })),
+      mentorProjects: data.mentorProjects.map((p) => ({
+        ...p,
+        assignees: p.assignees.map((assignee) => ({
+          ...assignee,
+          messages: trimMessagesForCache(assignee.messages),
+        })),
+      })),
+      directConversations: data.directConversations.map((d) => ({
+        ...d,
+        messages: trimMessagesForCache(d.messages),
+      })),
+    };
+    window.localStorage.setItem(
+      getChatCacheKey(userId),
+      JSON.stringify(compacted)
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+interface BucketItemPatch {
+  isOnline?: boolean;
+  unreadCount?: number;
+  conversation?: {
+    id: string;
+    scope?: ChatScope;
+    projectId?: string | null;
+    lastMessageAt: string | null;
+  } | null;
+  scope?: ChatScope;
+  projectId?: string | null;
+  messages?: ChatMessageDTO[];
 }
 
 function mergeUniqueMessages(
@@ -85,6 +183,10 @@ function mergeUniqueMessages(
   return deduped;
 }
 
+function makeContactKey(userId: string): string {
+  return `contact:${userId}`;
+}
+
 function makeMenteeKey(mentorId: string): string {
   return `mentee:${mentorId}`;
 }
@@ -101,7 +203,83 @@ function makeDirectKey(conv: ChatParticipantConversationDTO): string {
   return `direct:${conv.conversation?.id ?? `${conv.projectId ?? "global"}:${conv.id}`}`;
 }
 
+function scopeRank(scope: ChatScope): number {
+  if (scope === "MENTEE_MENTOR") return 0;
+  if (scope === "PROJECT_MENTOR") return 1;
+  return 2;
+}
+
+function pickPrimarySource(sources: ThreadSource[]): ThreadSource {
+  return [...sources].sort((a, b) => {
+    const aHasConv = a.conversation?.id ? 0 : 1;
+    const bHasConv = b.conversation?.id ? 0 : 1;
+    if (aHasConv !== bHasConv) return aHasConv - bHasConv;
+
+    const aTime = a.conversation?.lastMessageAt
+      ? new Date(a.conversation.lastMessageAt).getTime()
+      : 0;
+    const bTime = b.conversation?.lastMessageAt
+      ? new Date(b.conversation.lastMessageAt).getTime()
+      : 0;
+    if (aTime !== bTime) return bTime - aTime;
+
+    return scopeRank(a.scope) - scopeRank(b.scope);
+  })[0];
+}
+
+function resolveTargetSource(
+  thread: ActiveWorkspaceThread,
+  ctx: SelectedTaskContext | null,
+  currentUserId?: string | null
+): ThreadSource {
+  const primary = pickPrimarySource(thread.sources);
+  if (!ctx) return primary;
+
+  // Caller acting as mentee for this contact
+  if (ctx.mentorId === thread.id && ctx.assigneeId !== thread.id) {
+    return (
+      thread.sources.find((s) => s.scope === "MENTEE_MENTOR") ??
+      thread.sources.find((s) => s.projectId === ctx.projectId) ??
+      primary
+    );
+  }
+
+  const projectMatches = thread.sources.filter(
+    (s) => s.projectId === ctx.projectId
+  );
+  if (projectMatches.length > 0) {
+    if (ctx.mentorId === currentUserId) {
+      const mentorSource = projectMatches.find(
+        (s) => s.scope === "PROJECT_MENTOR"
+      );
+      if (mentorSource) return mentorSource;
+    }
+    return pickPrimarySource(projectMatches);
+  }
+
+  if (ctx.mentorId === currentUserId && ctx.assigneeId === thread.id) {
+    const menteeMentorSource = thread.sources.find(
+      (s) => s.scope === "MENTEE_MENTOR"
+    );
+    if (menteeMentorSource) return menteeMentorSource;
+  }
+
+  return primary;
+}
+
+function extractHttpStatus(err: unknown): number | undefined {
+  const errObj = err as {
+    description?: number | { status?: number };
+    context?: { status?: number };
+  };
+  if (typeof errObj?.description === "number") {
+    return errObj.description;
+  }
+  return errObj?.description?.status ?? errObj?.context?.status;
+}
+
 export function useMenteeChat({
+  currentUserId = null,
   initialMentorId = null,
   initialProjectId = null,
   initialWorkspaceMode = null,
@@ -115,9 +293,6 @@ export function useMenteeChat({
     ChatParticipantConversationDTO[]
   >([]);
 
-  const [workspaceMode, setWorkspaceMode] = useState<ChatWorkspaceMode>(
-    initialWorkspaceMode ?? "mentee"
-  );
   const [openTabKeys, setOpenTabKeys] = useState<string[]>([]);
   const [activeTabKey, setActiveTabKey] = useState<string | null>(null);
   const [selectedContext, setSelectedContext] =
@@ -126,7 +301,6 @@ export function useMenteeChat({
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [sending, setSending] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] =
     useState<SocketConnectionStatus>("idle");
 
@@ -141,15 +315,14 @@ export function useMenteeChat({
   );
   const activeTabKeyRef = useRef<string | null>(null);
   const allThreadsRef = useRef<ActiveWorkspaceThread[]>([]);
-  const modeInitializedRef = useRef(false);
 
-  // Build unified flat list of all accessible threads across all modes
+  // Build unified contact-deduped threads (exactly one tab per counterpart userId)
   const allThreads = useMemo<ActiveWorkspaceThread[]>(() => {
-    const list: ActiveWorkspaceThread[] = [];
+    const rawSources: ThreadSource[] = [];
 
     for (const m of mentors) {
-      list.push({
-        tabKey: makeMenteeKey(m.id),
+      rawSources.push({
+        sourceKey: makeMenteeKey(m.id),
         id: m.id,
         name: m.name,
         image: m.image,
@@ -166,8 +339,8 @@ export function useMenteeChat({
 
     for (const project of ownerProjects) {
       for (const member of project.members) {
-        list.push({
-          tabKey: makeOwnerKey(project.id, member.id),
+        rawSources.push({
+          sourceKey: makeOwnerKey(project.id, member.id),
           id: member.id,
           name: member.name,
           image: member.image,
@@ -185,14 +358,14 @@ export function useMenteeChat({
 
     for (const project of mentorProjects) {
       for (const assignee of project.assignees) {
-        list.push({
-          tabKey: makeMentorKey(project.id, assignee.id),
+        rawSources.push({
+          sourceKey: makeMentorKey(project.id, assignee.id),
           id: assignee.id,
           name: assignee.name,
           image: assignee.image,
           roleLabel: assignee.roleLabel,
           scope: assignee.scope,
-          projectId: project.id,
+          projectId: assignee.projectId ?? null,
           projectName: project.name,
           isOnline: assignee.isOnline,
           unreadCount: assignee.unreadCount,
@@ -203,8 +376,8 @@ export function useMenteeChat({
     }
 
     for (const conv of directConversations) {
-      list.push({
-        tabKey: makeDirectKey(conv),
+      rawSources.push({
+        sourceKey: makeDirectKey(conv),
         id: conv.id,
         name: conv.name,
         image: conv.image,
@@ -219,6 +392,75 @@ export function useMenteeChat({
       });
     }
 
+    const groupedByContact = new Map<string, ThreadSource[]>();
+    for (const src of rawSources) {
+      const bucket = groupedByContact.get(src.id);
+      if (bucket) {
+        bucket.push(src);
+      } else {
+        groupedByContact.set(src.id, [src]);
+      }
+    }
+
+    const list: ActiveWorkspaceThread[] = [];
+    for (const [contactId, sources] of groupedByContact.entries()) {
+      const primary = pickPrimarySource(sources);
+
+      const seenMsgIds = new Set<string>();
+      const mergedMessages: ChatMessageDTO[] = [];
+      for (const src of sources) {
+        for (const msg of src.messages) {
+          if (seenMsgIds.has(msg.id)) continue;
+          seenMsgIds.add(msg.id);
+          mergedMessages.push(msg);
+        }
+      }
+      mergedMessages.sort((a, b) => {
+        const diff =
+          new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+        return diff !== 0 ? diff : a.id.localeCompare(b.id);
+      });
+
+      const seenConvUnreads = new Set<string>();
+      let unreadCount = 0;
+      for (const src of sources) {
+        const key = src.conversation?.id ?? src.sourceKey;
+        if (seenConvUnreads.has(key)) continue;
+        seenConvUnreads.add(key);
+        unreadCount += src.unreadCount;
+      }
+
+      const distinctProjects = Array.from(
+        new Set(
+          sources
+            .map((s) => s.projectName)
+            .filter((name): name is string => Boolean(name))
+        )
+      );
+      const distinctRoles = Array.from(
+        new Set(sources.map((s) => s.roleLabel).filter(Boolean))
+      );
+
+      list.push({
+        tabKey: makeContactKey(contactId),
+        id: contactId,
+        name: primary.name,
+        image: primary.image,
+        roleLabel: distinctRoles.slice(0, 2).join(" / ") || primary.roleLabel,
+        scope: primary.scope,
+        projectId: primary.projectId,
+        projectName:
+          distinctProjects.length > 1
+            ? distinctProjects.join(" · ")
+            : distinctProjects[0] ?? null,
+        isOnline: sources.some((s) => s.isOnline),
+        unreadCount,
+        conversation: primary.conversation,
+        messages: mergedMessages,
+        sources,
+      });
+    }
+
     return list;
   }, [mentors, ownerProjects, mentorProjects, directConversations]);
 
@@ -230,119 +472,251 @@ export function useMenteeChat({
     allThreadsRef.current = allThreads;
   }, [allThreads]);
 
+  /**
+   * Shared state updater across all 4 conversation buckets (mentors, ownerProjects,
+   * mentorProjects, directConversations) so presence, messages, read receipts, and
+   * pagination stay synchronized without duplicated mapping loops.
+   */
+  const updateAllBuckets = useCallback(
+    (
+      matcher: (item: {
+        tabKey: string;
+        id: string;
+        conversation: { id: string } | null;
+      }) => boolean,
+      updater: (item: {
+        isOnline: boolean;
+        unreadCount: number;
+        conversation: {
+          id: string;
+          scope?: ChatScope;
+          projectId?: string | null;
+          lastMessageAt: string | null;
+        } | null;
+        scope?: ChatScope;
+        projectId?: string | null;
+        messages: ChatMessageDTO[];
+      }) => BucketItemPatch
+    ) => {
+      const mapParticipants = (
+        list: ChatParticipantConversationDTO[],
+        getTabKey: (item: ChatParticipantConversationDTO) => string
+      ) =>
+        list.map((item) => {
+          if (
+            !matcher({
+              tabKey: getTabKey(item),
+              id: item.id,
+              conversation: item.conversation,
+            })
+          ) {
+            return item;
+          }
+          const patch = updater({
+            isOnline: item.isOnline,
+            unreadCount: item.unreadCount,
+            conversation: item.conversation,
+            scope: item.scope,
+            projectId: item.projectId,
+            messages: item.messages,
+          });
+          return { ...item, ...patch };
+        });
+
+      setMentors((prev) =>
+        prev.map((m) => {
+          if (
+            !matcher({
+              tabKey: makeMenteeKey(m.id),
+              id: m.id,
+              conversation: m.conversation,
+            })
+          ) {
+            return m;
+          }
+          const patch = updater({
+            isOnline: Boolean(m.isOnline),
+            unreadCount: m.unreadCount ?? 0,
+            conversation: m.conversation,
+            messages: m.messages,
+          });
+          return {
+            ...m,
+            ...(patch.isOnline !== undefined ? { isOnline: patch.isOnline } : {}),
+            ...(patch.unreadCount !== undefined
+              ? { unreadCount: patch.unreadCount }
+              : {}),
+            ...(patch.conversation !== undefined
+              ? { conversation: patch.conversation }
+              : {}),
+            ...(patch.messages !== undefined ? { messages: patch.messages } : {}),
+          };
+        })
+      );
+
+      setOwnerProjects((prev) =>
+        prev.map((p) => ({
+          ...p,
+          members: mapParticipants(p.members, (m) => makeOwnerKey(p.id, m.id)),
+        }))
+      );
+
+      setMentorProjects((prev) =>
+        prev.map((p) => ({
+          ...p,
+          assignees: mapParticipants(p.assignees, (a) => makeMentorKey(p.id, a.id)),
+        }))
+      );
+
+      setDirectConversations((prev) => mapParticipants(prev, makeDirectKey));
+    },
+    []
+  );
+
   const applyInitialData = useCallback(
     (data: InitialChatDataDTO) => {
+      const mergePendingTail = (
+        prevMessages: ChatMessageDTO[],
+        serverMessages: ChatMessageDTO[]
+      ): ChatMessageDTO[] => {
+        const unsent = prevMessages.filter((m) => m.pending || m.failed);
+        return unsent.length > 0
+          ? [...serverMessages, ...unsent]
+          : serverMessages;
+      };
+
       setCurrentUser(data.currentUser);
-      setMentors(data.mentors ?? []);
+      setMentors((prev) => {
+        const prevMap = new Map(prev.map((m) => [m.id, m.messages]));
+        return (data.mentors ?? []).map((m) => ({
+          ...m,
+          messages: mergePendingTail(prevMap.get(m.id) ?? [], m.messages),
+        }));
+      });
       setProjects(data.projects ?? []);
-      setOwnerProjects(data.ownerProjects ?? []);
-      setMentorProjects(data.mentorProjects ?? []);
-      setDirectConversations(data.directConversations ?? []);
-
-      const nextMenteeKeys = (data.mentors ?? []).map((m) => makeMenteeKey(m.id));
-      const nextOwnerKeys = (data.ownerProjects ?? []).flatMap((p) =>
-        p.members.map((m) => makeOwnerKey(p.id, m.id))
-      );
-      const nextMentorKeys = (data.mentorProjects ?? []).flatMap((p) =>
-        p.assignees.map((a) => makeMentorKey(p.id, a.id))
-      );
-      const nextDirectKeys = (data.directConversations ?? []).map((c) =>
-        makeDirectKey(c)
-      );
-      const validKeys = new Set([
-        ...nextMenteeKeys,
-        ...nextOwnerKeys,
-        ...nextMentorKeys,
-        ...nextDirectKeys,
-      ]);
-
-      // Determine best initial mode once
-      let resolvedMode = workspaceMode;
-      if (!modeInitializedRef.current) {
-        modeInitializedRef.current = true;
-        if (initialWorkspaceMode) {
-          resolvedMode = initialWorkspaceMode;
-        } else if (
-          initialProjectId &&
-          (data.ownerProjects ?? []).some((p) => p.id === initialProjectId) &&
-          (data.mentors ?? []).length === 0
-        ) {
-          resolvedMode = "owner";
-        } else if ((data.mentors ?? []).length > 0) {
-          resolvedMode = "mentee";
-        } else if ((data.mentorProjects ?? []).length > 0) {
-          resolvedMode = "mentor";
-        } else if ((data.ownerProjects ?? []).length > 0) {
-          resolvedMode = "owner";
-        } else if ((data.directConversations ?? []).length > 0) {
-          resolvedMode = "direct";
-        } else {
-          resolvedMode = "mentee";
-        }
-        setWorkspaceMode(resolvedMode);
-      }
-
-      // Open default tabs for current mode & preserve any existing open tabs
-      setOpenTabKeys((prev) => {
-        const preserved = prev.filter((k) => validKeys.has(k));
-        if (preserved.length > 0) {
-          return preserved;
-        }
-        if (resolvedMode === "owner") return nextOwnerKeys;
-        if (resolvedMode === "mentor") return nextMentorKeys;
-        if (resolvedMode === "direct") return nextDirectKeys;
-        return nextMenteeKeys;
+      setOwnerProjects((prev) => {
+        const prevMap = new Map(
+          prev.flatMap((p) =>
+            p.members.map((m) => [`${p.id}:${m.id}`, m.messages] as const)
+          )
+        );
+        return (data.ownerProjects ?? []).map((p) => ({
+          ...p,
+          members: p.members.map((m) => ({
+            ...m,
+            messages: mergePendingTail(
+              prevMap.get(`${p.id}:${m.id}`) ?? [],
+              m.messages
+            ),
+          })),
+        }));
+      });
+      setMentorProjects((prev) => {
+        const prevMap = new Map(
+          prev.flatMap((p) =>
+            p.assignees.map((a) => [`${p.id}:${a.id}`, a.messages] as const)
+          )
+        );
+        return (data.mentorProjects ?? []).map((p) => ({
+          ...p,
+          assignees: p.assignees.map((a) => ({
+            ...a,
+            messages: mergePendingTail(
+              prevMap.get(`${p.id}:${a.id}`) ?? [],
+              a.messages
+            ),
+          })),
+        }));
+      });
+      setDirectConversations((prev) => {
+        const prevMap = new Map(
+          prev.map((d) => [makeDirectKey(d), d.messages] as const)
+        );
+        return (data.directConversations ?? []).map((d) => ({
+          ...d,
+          messages: mergePendingTail(
+            prevMap.get(makeDirectKey(d)) ?? [],
+            d.messages
+          ),
+        }));
       });
 
-      // Pick initial active tab
+      const allKeys = Array.from(
+        new Set([
+          ...(data.mentors ?? []).map((m) => makeContactKey(m.id)),
+          ...(data.ownerProjects ?? []).flatMap((p) =>
+            p.members.map((m) => makeContactKey(m.id))
+          ),
+          ...(data.mentorProjects ?? []).flatMap((p) =>
+            p.assignees.map((a) => makeContactKey(a.id))
+          ),
+          ...(data.directConversations ?? []).map((c) => makeContactKey(c.id)),
+        ])
+      );
+      const validKeys = new Set(allKeys);
+
+      setOpenTabKeys((prev) => {
+        const preserved = prev.filter((k) => validKeys.has(k));
+        return preserved.length > 0 ? preserved : allKeys;
+      });
+
       let nextActive: string | null = null;
-      if (resolvedMode === "owner") {
-        if (initialProjectId) {
-          const proj = (data.ownerProjects ?? []).find(
-            (p) => p.id === initialProjectId
-          );
-          if (proj?.members[0]) {
-            nextActive = makeOwnerKey(proj.id, proj.members[0].id);
-          }
+      if (data.selectedMentorId) {
+        nextActive = makeContactKey(data.selectedMentorId);
+      } else if (initialWorkspaceMode === "owner") {
+        const proj = initialProjectId
+          ? (data.ownerProjects ?? []).find((p) => p.id === initialProjectId)
+          : data.ownerProjects?.[0];
+        if (proj?.members[0]) {
+          nextActive = makeContactKey(proj.members[0].id);
         }
-        nextActive = nextActive ?? nextOwnerKeys[0] ?? null;
-      } else if (resolvedMode === "mentor") {
-        if (initialProjectId) {
-          const proj = (data.mentorProjects ?? []).find(
-            (p) => p.id === initialProjectId
-          );
-          if (proj?.assignees[0]) {
-            nextActive = makeMentorKey(proj.id, proj.assignees[0].id);
-          }
+      } else if (initialWorkspaceMode === "mentor") {
+        const proj = initialProjectId
+          ? (data.mentorProjects ?? []).find((p) => p.id === initialProjectId)
+          : data.mentorProjects?.[0];
+        if (proj?.assignees[0]) {
+          nextActive = makeContactKey(proj.assignees[0].id);
         }
-        nextActive = nextActive ?? nextMentorKeys[0] ?? null;
-      } else if (resolvedMode === "direct") {
-        nextActive = nextDirectKeys[0] ?? null;
-      } else {
-        if (data.selectedMentorId) {
-          nextActive = makeMenteeKey(data.selectedMentorId);
-        } else if (initialProjectId) {
-          const matchingProject = (data.projects ?? []).find(
-            (p) => p.id === initialProjectId
-          );
-          const firstTask = matchingProject?.tasks[0];
-          if (matchingProject && firstTask?.mentor) {
-            nextActive = makeMenteeKey(firstTask.mentor.id);
-            setSelectedContext({
-              projectId: matchingProject.id,
-              projectName: matchingProject.name,
-              taskId: firstTask.id,
-              taskTitle: firstTask.title,
-              mentorId: firstTask.mentor.id,
-            });
-          }
-        }
-        nextActive = nextActive ?? nextMenteeKeys[0] ?? null;
+      } else if (initialWorkspaceMode === "direct") {
+        const firstDirect = data.directConversations?.[0];
+        nextActive = firstDirect ? makeContactKey(firstDirect.id) : null;
       }
+
+      if (!nextActive && initialProjectId) {
+        const matchingProject = (data.projects ?? []).find(
+          (p) => p.id === initialProjectId
+        );
+        const firstTask = matchingProject?.tasks[0];
+        if (matchingProject && firstTask?.mentor) {
+          nextActive = makeContactKey(firstTask.mentor.id);
+          setSelectedContext({
+            projectId: matchingProject.id,
+            projectName: matchingProject.name,
+            taskId: firstTask.id,
+            taskTitle: firstTask.title,
+            mentorId: firstTask.mentor.id,
+          });
+        } else {
+          const mentorProj = (data.mentorProjects ?? []).find(
+            (p) => p.id === initialProjectId
+          );
+          if (mentorProj?.assignees[0]) {
+            nextActive = makeContactKey(mentorProj.assignees[0].id);
+          } else {
+            const ownerProj = (data.ownerProjects ?? []).find(
+              (p) => p.id === initialProjectId
+            );
+            if (ownerProj?.members[0]) {
+              nextActive = makeContactKey(ownerProj.members[0].id);
+            }
+          }
+        }
+      }
+
+      nextActive = nextActive ?? allKeys[0] ?? null;
 
       setActiveTabKey((prev) => (prev && validKeys.has(prev) ? prev : nextActive));
 
-      // Initialize pagination map across all existing conversations
       setPaginationByConv((prev) => {
         const next: Record<string, PaginationState> = {};
         const register = (
@@ -351,7 +725,7 @@ export function useMenteeChat({
         ) => {
           if (!conv?.id) return;
           next[conv.id] = prev[conv.id] ?? {
-            hasMore: messages.length >= 10,
+            hasMore: messages.length >= LOCAL_MESSAGE_LIMIT,
             nextCursor: messages[0]?.id ?? null,
             loading: false,
           };
@@ -370,40 +744,92 @@ export function useMenteeChat({
         return next;
       });
     },
-    [initialProjectId, initialWorkspaceMode, workspaceMode]
+    [initialProjectId, initialWorkspaceMode]
   );
 
-  const fetchInitialChat = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    setChatError(null);
-    try {
-      const qs = initialMentorId
-        ? `?mentor=${encodeURIComponent(initialMentorId)}`
-        : "";
-      const res = await fetch(`/api/chat${qs}`, { cache: "no-store" });
-      const payload = await res.json().catch(() => null);
-
-      if (!res.ok || !payload?.success) {
-        const msg =
-          payload?.message ||
-          payload?.error ||
-          "Unable to load chat workspace.";
-        setLoadError(msg);
-        return;
+  const fetchChatData = useCallback(
+    async ({ silent = false }: { silent?: boolean } = {}) => {
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+        setChatError(null);
       }
+      try {
+        const qs = initialMentorId
+          ? `?mentor=${encodeURIComponent(initialMentorId)}`
+          : "";
+        const res = await fetch(`/api/chat${qs}`, { cache: "no-store" });
+        const payload = await res.json().catch(() => null);
 
-      applyInitialData(payload.data as InitialChatDataDTO);
-    } catch {
-      setLoadError("Network error while loading chat workspace.");
-    } finally {
-      setLoading(false);
-    }
-  }, [initialMentorId, applyInitialData]);
+        if (!res.ok || !payload?.success) {
+          if (!silent) {
+            const msg =
+              payload?.message ||
+              payload?.error ||
+              "Unable to load chat workspace.";
+            setLoadError(msg);
+          }
+          return;
+        }
+
+        applyInitialData(payload.data as InitialChatDataDTO);
+      } catch {
+        if (!silent) {
+          setLoadError("Network error while loading chat workspace.");
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [initialMentorId, applyInitialData]
+  );
+
+  const fetchInitialChat = useCallback(() => {
+    return fetchChatData({ silent: false });
+  }, [fetchChatData]);
 
   useEffect(() => {
-    void fetchInitialChat();
-  }, [fetchInitialChat]);
+    let hadCache = false;
+    if (currentUserId && !initialMentorId) {
+      const cached = readChatCache(currentUserId);
+      const hasCachedConversations = Boolean(
+        cached &&
+          (cached.mentors.length > 0 ||
+            cached.ownerProjects.some((p) => p.members.length > 0) ||
+            cached.mentorProjects.some((p) => p.assignees.length > 0) ||
+            cached.directConversations.length > 0)
+      );
+      if (cached && hasCachedConversations) {
+        hadCache = true;
+        applyInitialData(cached);
+        setLoading(false);
+      }
+    }
+    void fetchChatData({ silent: hadCache });
+  }, [currentUserId, initialMentorId, applyInitialData, fetchChatData]);
+
+  // Persist a compact local copy (latest 20 messages per conversation) for instant next render
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    writeChatCache(currentUser.id, {
+      currentUser,
+      selectedMentorId: null,
+      mentors,
+      projects,
+      ownerProjects,
+      mentorProjects,
+      directConversations,
+    });
+  }, [
+    currentUser,
+    mentors,
+    projects,
+    ownerProjects,
+    mentorProjects,
+    directConversations,
+  ]);
 
   const attachConversationToState = useCallback(
     (
@@ -413,40 +839,21 @@ export function useMenteeChat({
       projectId: string | null,
       lastMessageAt: string | null
     ) => {
-      const summary = { id: convId, scope, projectId, lastMessageAt };
-      setMentors((prev) =>
-        prev.map((m) =>
-          makeMenteeKey(m.id) === tabKey && !m.conversation
-            ? { ...m, conversation: summary }
-            : m
-        )
-      );
-      setOwnerProjects((prev) =>
-        prev.map((p) => ({
-          ...p,
-          members: p.members.map((m) =>
-            makeOwnerKey(p.id, m.id) === tabKey && !m.conversation
-              ? { ...m, conversation: summary }
-              : m
-          ),
-        }))
-      );
-      setMentorProjects((prev) =>
-        prev.map((p) => ({
-          ...p,
-          assignees: p.assignees.map((a) =>
-            makeMentorKey(p.id, a.id) === tabKey && !a.conversation
-              ? { ...a, scope, projectId, conversation: summary }
-              : a
-          ),
-        }))
+      updateAllBuckets(
+        (item) => item.tabKey === tabKey && !item.conversation,
+        () => ({
+          scope,
+          projectId,
+          conversation: { id: convId, scope, projectId, lastMessageAt },
+        })
       );
     },
-    []
+    [updateAllBuckets]
   );
 
   const openThreadConversation = useCallback(
-    async (thread: ActiveWorkspaceThread): Promise<string | null> => {
+    async (thread: ThreadSource | ActiveWorkspaceThread): Promise<string | null> => {
+      const targetKey = "sourceKey" in thread ? thread.sourceKey : thread.tabKey;
       const payload =
         thread.scope === "PROJECT_OWNER"
           ? {
@@ -458,12 +865,6 @@ export function useMenteeChat({
           ? {
               scope: "PROJECT_MENTOR" as const,
               projectId: thread.projectId ?? undefined,
-              targetUserId: thread.id,
-            }
-          : thread.tabKey.startsWith("mentor:") && thread.projectId
-          ? {
-              scope: "PROJECT_MENTOR" as const,
-              projectId: thread.projectId,
               targetUserId: thread.id,
             }
           : {
@@ -496,7 +897,7 @@ export function useMenteeChat({
 
               const convId = ack.data.conversationId;
               attachConversationToState(
-                thread.tabKey,
+                targetKey,
                 convId,
                 ack.data.scope ?? thread.scope,
                 ack.data.projectId ?? thread.projectId,
@@ -508,7 +909,7 @@ export function useMenteeChat({
         });
       }
 
-      // HTTP fallback when custom Socket.IO server is unavailable (e.g. plain next dev)
+      // HTTP fallback when custom Socket.IO server is unavailable (plain next dev)
       try {
         const res = await fetch("/api/chat/conversations", {
           method: "POST",
@@ -525,7 +926,7 @@ export function useMenteeChat({
 
         const convId = body.data.id as string;
         attachConversationToState(
-          thread.tabKey,
+          targetKey,
           convId,
           (body.data.scope as ChatScope | undefined) ?? thread.scope,
           (body.data.projectId as string | null | undefined) ?? thread.projectId,
@@ -582,7 +983,11 @@ export function useMenteeChat({
         (t) => t.tabKey === activeTabKeyRef.current
       );
       if (current) {
-        void openThreadConversation(current);
+        const toJoin = current.sources.filter((s) => Boolean(s.conversation?.id));
+        const targets = toJoin.length > 0 ? toJoin : [pickPrimarySource(current.sources)];
+        for (const src of targets) {
+          void openThreadConversation(src);
+        }
       }
     });
 
@@ -595,17 +1000,8 @@ export function useMenteeChat({
     });
 
     socket.on("connect_error", (err) => {
-      const errAny = err as Error & {
-        description?: number | { status?: number };
-        context?: { status?: number };
-      };
-      const status =
-        typeof errAny?.description === "number"
-          ? errAny.description
-          : errAny?.description?.status ?? errAny?.context?.status;
-
-      // If /socket.io returns 404 (plain next dev without custom server.ts), stop polling and switch cleanly to HTTP
-      if (status === 404) {
+      // Only fall back to HTTP mode on confirmed HTTP 404 (custom server.ts not mounted)
+      if (extractHttpStatus(err) === 404) {
         socket.disconnect();
         setConnectionStatus("http");
         setChatError(null);
@@ -619,38 +1015,27 @@ export function useMenteeChat({
     });
 
     socket.io.on("reconnect_failed", () => {
-      setConnectionStatus("http");
-      setChatError(null);
+      setConnectionStatus("disconnected");
+      setChatError("Real-time connection lost. Retry to reconnect.");
     });
 
     socket.on(
       "user:presence",
       (payload: { userId: string; isOnline: boolean }) => {
-        setMentors((prev) =>
-          prev.map((m) =>
-            m.id === payload.userId ? { ...m, isOnline: payload.isOnline } : m
-          )
-        );
-        setOwnerProjects((prev) =>
-          prev.map((p) => ({
-            ...p,
-            members: p.members.map((m) =>
-              m.id === payload.userId ? { ...m, isOnline: payload.isOnline } : m
-            ),
-          }))
-        );
-        setMentorProjects((prev) =>
-          prev.map((p) => ({
-            ...p,
-            assignees: p.assignees.map((a) =>
-              a.id === payload.userId ? { ...a, isOnline: payload.isOnline } : a
-            ),
-          }))
-        );
-        setDirectConversations((prev) =>
-          prev.map((c) =>
-            c.id === payload.userId ? { ...c, isOnline: payload.isOnline } : c
-          )
+        updateAllBuckets(
+          (item) => item.id === payload.userId,
+          (item) => ({
+            isOnline: payload.isOnline,
+            ...(payload.isOnline
+              ? {
+                  messages: item.messages.map((m) =>
+                    !m.pending && !m.failed && !m.delivered
+                      ? { ...m, delivered: true }
+                      : m
+                  ),
+                }
+              : {}),
+          })
         );
       }
     );
@@ -659,76 +1044,72 @@ export function useMenteeChat({
       const convId = incoming.conversationId;
       if (!convId) return;
 
-      const activeThread = allThreadsRef.current.find(
+      const matchedExisting = allThreadsRef.current.some((t) =>
+        t.sources.some((s) => s.conversation?.id === convId)
+      );
+
+      if (!matchedExisting) {
+        // Newly initiated incoming conversation (e.g. Owner/Mentor started thread)
+        void fetchChatData({ silent: true });
+        return;
+      }
+
+      const activeThreadNow = allThreadsRef.current.find(
         (t) => t.tabKey === activeTabKeyRef.current
       );
-      const isViewingConv = activeThread?.conversation?.id === convId;
-      const isFromPeer =
-        currentUser?.id ? incoming.senderId !== currentUser.id : true;
+      const isViewingConv =
+        activeThreadNow?.sources.some((s) => s.conversation?.id === convId) ??
+        false;
+      const isFromPeer = currentUser?.id
+        ? incoming.senderId !== currentUser.id
+        : true;
 
-      const updateParticipantList = (
-        list: ChatParticipantConversationDTO[]
-      ): ChatParticipantConversationDTO[] =>
-        list.map((item) => {
-          if (item.conversation?.id !== convId) return item;
-          const nextMessages = mergeUniqueMessages(
-            item.messages,
-            [incoming],
-            "append"
-          );
+      updateAllBuckets(
+        (item) => item.conversation?.id === convId,
+        (item) => {
           const alreadyHad = item.messages.some((msg) => msg.id === incoming.id);
+          let nextMessages = item.messages;
+          if (!alreadyHad) {
+            if (!isFromPeer) {
+              const incomingWithDelivery: ChatMessageDTO = {
+                ...incoming,
+                delivered: incoming.delivered || item.isOnline,
+              };
+              const pendingIdx = item.messages.findIndex(
+                (msg) =>
+                  msg.pending &&
+                  msg.senderId === incoming.senderId &&
+                  msg.content === incoming.content
+              );
+              if (pendingIdx !== -1) {
+                nextMessages = item.messages.map((msg, idx) =>
+                  idx === pendingIdx ? incomingWithDelivery : msg
+                );
+              } else {
+                nextMessages = mergeUniqueMessages(
+                  item.messages,
+                  [incomingWithDelivery],
+                  "append"
+                );
+              }
+            } else {
+              nextMessages = mergeUniqueMessages(item.messages, [incoming], "append");
+            }
+          }
           return {
-            ...item,
             unreadCount:
               !isViewingConv && isFromPeer && !alreadyHad
                 ? item.unreadCount + 1
                 : isViewingConv
                 ? 0
                 : item.unreadCount,
-            conversation: {
-              ...item.conversation,
-              lastMessageAt: incoming.createdAt,
-            },
+            conversation: item.conversation
+              ? { ...item.conversation, lastMessageAt: incoming.createdAt }
+              : null,
             messages: nextMessages,
           };
-        });
-
-      setMentors((prev) =>
-        prev.map((m) => {
-          if (m.conversation?.id !== convId) return m;
-          const alreadyHad = m.messages.some((msg) => msg.id === incoming.id);
-          return {
-            ...m,
-            unreadCount:
-              !isViewingConv && isFromPeer && !alreadyHad
-                ? (m.unreadCount ?? 0) + 1
-                : isViewingConv
-                ? 0
-                : m.unreadCount ?? 0,
-            conversation: {
-              ...m.conversation,
-              lastMessageAt: incoming.createdAt,
-            },
-            messages: mergeUniqueMessages(m.messages, [incoming], "append"),
-          };
-        })
+        }
       );
-
-      setOwnerProjects((prev) =>
-        prev.map((p) => ({
-          ...p,
-          members: updateParticipantList(p.members),
-        }))
-      );
-
-      setMentorProjects((prev) =>
-        prev.map((p) => ({
-          ...p,
-          assignees: updateParticipantList(p.assignees),
-        }))
-      );
-
-      setDirectConversations((prev) => updateParticipantList(prev));
 
       setTypingByConv((prev) =>
         prev[convId] ? { ...prev, [convId]: false } : prev
@@ -747,54 +1128,26 @@ export function useMenteeChat({
         readAt: string;
         messageIds?: string[];
       }) => {
-        const markReadOnMessages = (messages: ChatMessageDTO[]) =>
-          messages.map((msg) => {
-            if (msg.senderId === receipt.readerId || msg.readAt) return msg;
-            if (
-              receipt.messageIds &&
-              receipt.messageIds.length > 0 &&
-              !receipt.messageIds.includes(msg.id)
-            ) {
-              return msg;
-            }
-            return { ...msg, readAt: receipt.readAt };
-          });
-
-        const clearUnreadIfReaderIsMe = (existingCount: number) =>
-          currentUser?.id && receipt.readerId === currentUser.id
-            ? 0
-            : existingCount;
-
-        setMentors((prev) =>
-          prev.map((m) =>
-            m.conversation?.id === receipt.conversationId
-              ? {
-                  ...m,
-                  unreadCount: clearUnreadIfReaderIsMe(m.unreadCount ?? 0),
-                  messages: markReadOnMessages(m.messages),
-                }
-              : m
-          )
+        updateAllBuckets(
+          (item) => item.conversation?.id === receipt.conversationId,
+          (item) => ({
+            unreadCount:
+              currentUser?.id && receipt.readerId === currentUser.id
+                ? 0
+                : item.unreadCount,
+            messages: item.messages.map((msg) => {
+              if (msg.senderId === receipt.readerId || msg.readAt) return msg;
+              if (
+                receipt.messageIds &&
+                receipt.messageIds.length > 0 &&
+                !receipt.messageIds.includes(msg.id)
+              ) {
+                return msg;
+              }
+              return { ...msg, readAt: receipt.readAt };
+            }),
+          })
         );
-
-        const updateParticipants = (list: ChatParticipantConversationDTO[]) =>
-          list.map((item) =>
-            item.conversation?.id === receipt.conversationId
-              ? {
-                  ...item,
-                  unreadCount: clearUnreadIfReaderIsMe(item.unreadCount),
-                  messages: markReadOnMessages(item.messages),
-                }
-              : item
-          );
-
-        setOwnerProjects((prev) =>
-          prev.map((p) => ({ ...p, members: updateParticipants(p.members) }))
-        );
-        setMentorProjects((prev) =>
-          prev.map((p) => ({ ...p, assignees: updateParticipants(p.assignees) }))
-        );
-        setDirectConversations((prev) => updateParticipants(prev));
       }
     );
 
@@ -835,88 +1188,86 @@ export function useMenteeChat({
     hasAnyEligibleWorkspace,
     emitReadReceipt,
     openThreadConversation,
+    updateAllBuckets,
+    fetchChatData,
     currentUser?.id,
   ]);
+
+  // Lightweight polling & focus sync only when running in plain HTTP mode
+  useEffect(() => {
+    if (connectionStatus !== "http") return;
+
+    const handleFocus = () => {
+      void fetchChatData({ silent: true });
+    };
+    window.addEventListener("focus", handleFocus);
+
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        void fetchChatData({ silent: true });
+      }
+    }, 15_000);
+
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      clearInterval(timer);
+    };
+  }, [connectionStatus, fetchChatData]);
 
   const activeThread = useMemo(
     () => allThreads.find((t) => t.tabKey === activeTabKey) ?? null,
     [allThreads, activeTabKey]
   );
 
-  // Join active room and clear unread messages when viewing a thread
+  // Join active conversation room(s) ONCE per tab/connection transition (not on every message)
   useEffect(() => {
-    if (!activeThread || connectionStatus !== "connected" || !currentUser?.id) {
+    if (!activeTabKey || connectionStatus !== "connected" || !currentUser?.id) {
       return;
     }
 
-    void openThreadConversation(activeThread).then((convId) => {
-      if (!convId) return;
-      const hasUnreadFromPeer =
-        activeThread.unreadCount > 0 ||
-        activeThread.messages.some(
-          (m) => m.senderId !== currentUser.id && !m.readAt
-        );
-      if (hasUnreadFromPeer) {
-        emitReadReceipt(convId);
-      }
-    });
+    const thread = allThreadsRef.current.find((t) => t.tabKey === activeTabKey);
+    if (!thread) return;
+
+    const existingSources = thread.sources.filter((s) =>
+      Boolean(s.conversation?.id)
+    );
+    const targets =
+      existingSources.length > 0
+        ? existingSources
+        : [pickPrimarySource(thread.sources)];
+
+    for (const src of targets) {
+      void openThreadConversation(src).then((convId) => {
+        if (!convId) return;
+        const hasUnreadFromPeer =
+          src.unreadCount > 0 ||
+          src.messages.some(
+            (m) => m.senderId !== currentUser.id && !m.readAt
+          );
+        if (hasUnreadFromPeer) {
+          emitReadReceipt(convId);
+        }
+      });
+    }
   }, [
-    activeThread,
+    activeTabKey,
     connectionStatus,
     currentUser?.id,
     emitReadReceipt,
     openThreadConversation,
   ]);
 
-  const modeThreads = useMemo(() => {
-    if (workspaceMode === "owner") {
-      return allThreads.filter((t) => t.tabKey.startsWith("owner:"));
-    }
-    if (workspaceMode === "mentor") {
-      return allThreads.filter((t) => t.tabKey.startsWith("mentor:"));
-    }
-    if (workspaceMode === "direct") {
-      return allThreads.filter((t) => t.tabKey.startsWith("direct:"));
-    }
-    return allThreads.filter((t) => t.tabKey.startsWith("mentee:"));
-  }, [allThreads, workspaceMode]);
-
   const openTabs = useMemo(
     () =>
       openTabKeys
-        .map((key) => modeThreads.find((t) => t.tabKey === key))
+        .map((key) => allThreads.find((t) => t.tabKey === key))
         .filter((t): t is ActiveWorkspaceThread => Boolean(t)),
-    [openTabKeys, modeThreads]
+    [openTabKeys, allThreads]
   );
 
-  const closedModeThreads = useMemo(
-    () => modeThreads.filter((t) => !openTabKeys.includes(t.tabKey)),
-    [modeThreads, openTabKeys]
-  );
-
-  const switchWorkspaceMode = useCallback(
-    (nextMode: ChatWorkspaceMode) => {
-      setChatError(null);
-      setWorkspaceMode(nextMode);
-      setSelectedContext(null);
-
-      const prefix = `${nextMode}:`;
-      const matchingThreads = allThreads.filter((t) =>
-        t.tabKey.startsWith(prefix)
-      );
-      const firstKey = matchingThreads[0]?.tabKey ?? null;
-
-      setOpenTabKeys((prev) => {
-        const existingForMode = prev.filter((k) => k.startsWith(prefix));
-        if (existingForMode.length > 0) return prev;
-        return Array.from(
-          new Set([...prev, ...matchingThreads.map((t) => t.tabKey)])
-        );
-      });
-
-      setActiveTabKey(firstKey);
-    },
-    [allThreads]
+  const closedThreads = useMemo(
+    () => allThreads.filter((t) => !openTabKeys.includes(t.tabKey)),
+    [allThreads, openTabKeys]
   );
 
   const selectThreadTab = useCallback((tabKey: string) => {
@@ -928,11 +1279,9 @@ export function useMenteeChat({
 
     setSelectedContext((prev) => {
       if (!prev) return null;
-      if (tabKey === makeMenteeKey(prev.mentorId)) return prev;
-      if (tabKey.startsWith("mentor:") && prev.assigneeId) {
-        return tabKey === makeMentorKey(prev.projectId, prev.assigneeId)
-          ? prev
-          : null;
+      const contactId = tabKey.replace(/^contact:/, "");
+      if (prev.mentorId === contactId || prev.assigneeId === contactId) {
+        return prev;
       }
       return null;
     });
@@ -943,15 +1292,13 @@ export function useMenteeChat({
       setOpenTabKeys((prev) => {
         const next = prev.filter((k) => k !== tabKey);
         if (activeTabKey === tabKey) {
-          const modePrefix = `${workspaceMode}:`;
-          const remainingInMode = next.filter((k) => k.startsWith(modePrefix));
-          setActiveTabKey(remainingInMode[0] ?? null);
+          setActiveTabKey(next[0] ?? null);
           setSelectedContext(null);
         }
         return next;
       });
     },
-    [activeTabKey, workspaceMode]
+    [activeTabKey]
   );
 
   const selectTaskContext = useCallback(
@@ -973,21 +1320,34 @@ export function useMenteeChat({
       setChatError(null);
       setSelectedContext(task);
 
-      const targetKey =
-        workspaceMode === "mentor" && task.assigneeId
-          ? makeMentorKey(task.projectId, task.assigneeId)
-          : makeMenteeKey(task.mentorId);
+      if (!activeTabKey) {
+        const peerId =
+          task.assigneeId && task.assigneeId !== currentUser?.id
+            ? task.assigneeId
+            : task.mentorId;
+        const targetKey = makeContactKey(peerId);
 
-      setOpenTabKeys((prev) =>
-        prev.includes(targetKey) ? prev : [...prev, targetKey]
-      );
-      setActiveTabKey(targetKey);
+        setOpenTabKeys((prev) =>
+          prev.includes(targetKey) ? prev : [...prev, targetKey]
+        );
+        setActiveTabKey(targetKey);
+      }
     },
-    [selectedContext, workspaceMode]
+    [activeTabKey, currentUser?.id, selectedContext]
   );
 
   const loadOlderMessages = useCallback(async () => {
-    const convId = activeThread?.conversation?.id;
+    if (!activeThread) return;
+
+    const paginatedSource =
+      activeThread.sources.find((s) => {
+        const cid = s.conversation?.id;
+        if (!cid) return false;
+        const p = paginationByConv[cid];
+        return !p?.loading && p?.hasMore !== false;
+      }) ?? activeThread.sources.find((s) => Boolean(s.conversation?.id));
+
+    const convId = paginatedSource?.conversation?.id;
     if (!convId) return;
 
     const currentPagination = paginationByConv[convId];
@@ -995,7 +1355,7 @@ export function useMenteeChat({
       return;
     }
 
-    const oldestId = activeThread.messages[0]?.id;
+    const oldestId = paginatedSource.messages[0]?.id;
     setPaginationByConv((prev) => ({
       ...prev,
       [convId]: {
@@ -1032,41 +1392,12 @@ export function useMenteeChat({
         hasMore: boolean;
       };
 
-      const prependToList = (list: ChatParticipantConversationDTO[]) =>
-        list.map((item) =>
-          item.conversation?.id === convId
-            ? {
-                ...item,
-                messages: mergeUniqueMessages(
-                  item.messages,
-                  page.messages,
-                  "prepend"
-                ),
-              }
-            : item
-        );
-
-      setMentors((prev) =>
-        prev.map((m) =>
-          m.conversation?.id === convId
-            ? {
-                ...m,
-                messages: mergeUniqueMessages(
-                  m.messages,
-                  page.messages,
-                  "prepend"
-                ),
-              }
-            : m
-        )
+      updateAllBuckets(
+        (item) => item.conversation?.id === convId,
+        (item) => ({
+          messages: mergeUniqueMessages(item.messages, page.messages, "prepend"),
+        })
       );
-      setOwnerProjects((prev) =>
-        prev.map((p) => ({ ...p, members: prependToList(p.members) }))
-      );
-      setMentorProjects((prev) =>
-        prev.map((p) => ({ ...p, assignees: prependToList(p.assignees) }))
-      );
-      setDirectConversations((prev) => prependToList(prev));
 
       setPaginationByConv((prev) => ({
         ...prev,
@@ -1083,110 +1414,91 @@ export function useMenteeChat({
         [convId]: { ...prev[convId], loading: false },
       }));
     }
-  }, [activeThread, paginationByConv]);
+  }, [activeThread, paginationByConv, updateAllBuckets]);
 
-  const sendMessage = useCallback(
-    async (rawContent: string): Promise<boolean> => {
-      const content = rawContent.trim();
-      if (!content || !activeThread) return false;
+  const dispatchMessage = useCallback(
+    async ({
+      source,
+      content,
+      contextPayload,
+      tempId,
+    }: {
+      source: ThreadSource;
+      content: string;
+      contextPayload: { projectId: string | null; taskId: string | null };
+      tempId: string;
+    }): Promise<boolean> => {
+      const targetTabKey = source.sourceKey;
+      const existingConvId = source.conversation?.id ?? null;
 
-      const socket = socketRef.current;
-      const canUseSocket = Boolean(socket && socket.connected);
-      if (!canUseSocket && connectionStatus !== "http") {
-        setChatError("You are offline. Reconnect before sending a message.");
-        return false;
-      }
+      const matchTargetBucket = (item: {
+        tabKey: string;
+        conversation: { id: string } | null;
+      }) =>
+        item.tabKey === targetTabKey ||
+        Boolean(existingConvId && item.conversation?.id === existingConvId);
 
-      setSending(true);
-      setChatError(null);
+      const confirmSavedMessage = (
+        convId: string,
+        rawMsg: ChatMessageDTO,
+        delivered: boolean
+      ) => {
+        const msg: ChatMessageDTO = {
+          ...rawMsg,
+          delivered: rawMsg.delivered || delivered,
+        };
+        updateAllBuckets(
+          (item) => item.tabKey === targetTabKey || item.conversation?.id === convId,
+          (item) => {
+            const alreadyExists = item.messages.some((m) => m.id === msg.id);
+            const hasTemp = item.messages.some((m) => m.id === tempId);
+            const nextMessages = alreadyExists
+              ? item.messages.filter((m) => m.id !== tempId)
+              : hasTemp
+              ? item.messages.map((m) => (m.id === tempId ? msg : m))
+              : mergeUniqueMessages(item.messages, [msg], "append");
 
-      const appendSavedMessage = (convId: string, msg: ChatMessageDTO) => {
-        const appendToList = (list: ChatParticipantConversationDTO[]) =>
-          list.map((item) =>
-            item.conversation?.id === convId
-              ? {
-                  ...item,
-                  conversation: {
-                    ...item.conversation,
-                    lastMessageAt: msg.createdAt,
-                  },
-                  messages: mergeUniqueMessages(
-                    item.messages,
-                    [msg],
-                    "append"
-                  ),
-                }
-              : item
-          );
-
-        setMentors((prev) =>
-          prev.map((m) =>
-            m.conversation?.id === convId
-              ? {
-                  ...m,
-                  conversation: {
-                    ...m.conversation,
-                    lastMessageAt: msg.createdAt,
-                  },
-                  messages: mergeUniqueMessages(
-                    m.messages,
-                    [msg],
-                    "append"
-                  ),
-                }
-              : m
-          )
+            return {
+              conversation: item.conversation
+                ? { ...item.conversation, lastMessageAt: msg.createdAt }
+                : null,
+              messages: nextMessages,
+            };
+          }
         );
-        setOwnerProjects((prev) =>
-          prev.map((p) => ({ ...p, members: appendToList(p.members) }))
+      };
+
+      const markTempFailed = (convId: string | null, errorMessage: string) => {
+        setChatError(errorMessage);
+        updateAllBuckets(
+          (item) =>
+            matchTargetBucket(item) ||
+            Boolean(convId && item.conversation?.id === convId),
+          (item) => ({
+            messages: item.messages.map((m) =>
+              m.id === tempId
+                ? { ...m, pending: false, failed: true, errorMessage }
+                : m
+            ),
+          })
         );
-        setMentorProjects((prev) =>
-          prev.map((p) => ({
-            ...p,
-            assignees: appendToList(p.assignees),
-          }))
-        );
-        setDirectConversations((prev) => appendToList(prev));
       };
 
       try {
-        let convId = activeThread.conversation?.id ?? null;
+        let convId = existingConvId;
         if (!convId) {
-          convId = await openThreadConversation(activeThread);
+          convId = await openThreadConversation(source);
         }
         if (!convId) {
-          setSending(false);
+          markTempFailed(null, "Unable to open conversation.");
           return false;
         }
 
-        let contextPayload: { projectId: string | null; taskId: string | null } = {
-          projectId: null,
-          taskId: null,
-        };
-
-        if (workspaceMode === "mentee") {
-          contextPayload =
-            selectedContext && selectedContext.mentorId === activeThread.id
-              ? {
-                  projectId: selectedContext.projectId,
-                  taskId: selectedContext.taskId,
-                }
-              : { projectId: null, taskId: null };
-        } else if (workspaceMode === "mentor") {
-          contextPayload =
-            selectedContext && selectedContext.assigneeId === activeThread.id
-              ? {
-                  projectId: selectedContext.projectId,
-                  taskId: selectedContext.taskId,
-                }
-              : { projectId: activeThread.projectId, taskId: null };
-        } else if (activeThread.projectId) {
-          contextPayload = { projectId: activeThread.projectId, taskId: null };
-        }
-
-        if (canUseSocket && socket) {
-          const ok = await new Promise<boolean>((resolve) => {
-            socket.emit(
+        const activeSocket = socketRef.current;
+        const canSocketSend = Boolean(activeSocket && activeSocket.connected);
+        if (canSocketSend && activeSocket) {
+          return await new Promise<boolean>((resolve) => {
+            activeSocket.emit(
               "message:send",
               {
                 conversationId: convId,
@@ -1200,19 +1512,24 @@ export function useMenteeChat({
                 error?: string;
               }) => {
                 if (!ack?.ok) {
-                  setChatError(ack?.error || "Unable to send message.");
+                  markTempFailed(
+                    convId,
+                    ack?.error || "Unable to send message."
+                  );
                   resolve(false);
                   return;
                 }
                 if (ack.data?.message) {
-                  appendSavedMessage(convId, ack.data.message);
+                  confirmSavedMessage(
+                    convId,
+                    ack.data.message,
+                    source.isOnline
+                  );
                 }
                 resolve(true);
               }
             );
           });
-
-          return ok;
         }
 
         const res = await fetch(
@@ -1229,34 +1546,166 @@ export function useMenteeChat({
         );
         const body = await res.json().catch(() => null);
         if (!res.ok || !body?.success || !body?.data) {
-          setChatError(body?.message || body?.error || "Unable to send message.");
+          markTempFailed(
+            convId,
+            body?.message || body?.error || "Unable to send message."
+          );
           return false;
         }
-        appendSavedMessage(convId, body.data as ChatMessageDTO);
+        confirmSavedMessage(convId, body.data as ChatMessageDTO, source.isOnline);
         return true;
-      } finally {
-        setSending(false);
+      } catch {
+        markTempFailed(existingConvId, "Network error while sending message.");
+        return false;
       }
+    },
+    [openThreadConversation, updateAllBuckets]
+  );
+
+  const sendMessage = useCallback(
+    async (rawContent: string): Promise<boolean> => {
+      const content = rawContent.trim();
+      if (!content || !activeThread) return false;
+
+      const socket = socketRef.current;
+      const canUseSocket = Boolean(socket && socket.connected);
+      if (!canUseSocket && connectionStatus !== "http") {
+        setChatError("You are offline. Reconnect before sending a message.");
+        return false;
+      }
+
+      setChatError(null);
+
+      const targetSource = resolveTargetSource(
+        activeThread,
+        selectedContext,
+        currentUser?.id
+      );
+
+      let contextPayload: { projectId: string | null; taskId: string | null } = {
+        projectId: null,
+        taskId: null,
+      };
+
+      if (selectedContext) {
+        contextPayload = {
+          projectId: selectedContext.projectId,
+          taskId: selectedContext.taskId,
+        };
+      } else if (targetSource.scope !== "MENTEE_MENTOR" && targetSource.projectId) {
+        contextPayload = { projectId: targetSource.projectId, taskId: null };
+      }
+
+      const targetTabKey = targetSource.sourceKey;
+      const existingConvId = targetSource.conversation?.id ?? null;
+      const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const tempMsg: ChatMessageDTO = {
+        id: tempId,
+        conversationId: existingConvId ?? undefined,
+        senderId: currentUser?.id ?? "",
+        content,
+        type: "TEXT",
+        projectId: contextPayload.projectId,
+        taskId: contextPayload.taskId,
+        readAt: null,
+        createdAt: new Date().toISOString(),
+        pending: true,
+      };
+
+      updateAllBuckets(
+        (item) =>
+          item.tabKey === targetTabKey ||
+          Boolean(existingConvId && item.conversation?.id === existingConvId),
+        (item) => ({
+          messages: [...item.messages, tempMsg],
+        })
+      );
+
+      return dispatchMessage({
+        source: targetSource,
+        content,
+        contextPayload,
+        tempId,
+      });
     },
     [
       activeThread,
       connectionStatus,
-      openThreadConversation,
+      currentUser?.id,
+      dispatchMessage,
       selectedContext,
-      workspaceMode,
+      updateAllBuckets,
+    ]
+  );
+
+  const retryMessage = useCallback(
+    async (failedMsg: ChatMessageDTO): Promise<boolean> => {
+      if (!activeThread) return false;
+      const socket = socketRef.current;
+      const canUseSocket = Boolean(socket && socket.connected);
+      if (!canUseSocket && connectionStatus !== "http") {
+        setChatError("You are offline. Reconnect before retrying.");
+        return false;
+      }
+
+      setChatError(null);
+      const targetSource =
+        (failedMsg.conversationId
+          ? activeThread.sources.find(
+              (s) => s.conversation?.id === failedMsg.conversationId
+            )
+          : undefined) ??
+        resolveTargetSource(activeThread, selectedContext, currentUser?.id);
+
+      const targetTabKey = targetSource.sourceKey;
+      const existingConvId = targetSource.conversation?.id ?? null;
+
+      updateAllBuckets(
+        (item) =>
+          item.tabKey === targetTabKey ||
+          Boolean(existingConvId && item.conversation?.id === existingConvId),
+        (item) => ({
+          messages: item.messages.map((m) =>
+            m.id === failedMsg.id
+              ? { ...m, pending: true, failed: false, errorMessage: undefined }
+              : m
+          ),
+        })
+      );
+
+      return dispatchMessage({
+        source: targetSource,
+        content: failedMsg.content,
+        contextPayload: {
+          projectId: failedMsg.projectId ?? null,
+          taskId: failedMsg.taskId ?? null,
+        },
+        tempId: failedMsg.id,
+      });
+    },
+    [
+      activeThread,
+      connectionStatus,
+      currentUser?.id,
+      dispatchMessage,
+      selectedContext,
+      updateAllBuckets,
     ]
   );
 
   const emitTyping = useCallback(
     (isTyping: boolean) => {
-      const convId = activeThread?.conversation?.id;
+      if (!activeThread) return;
+      const convId =
+        resolveTargetSource(activeThread, selectedContext, currentUser?.id)
+          .conversation?.id ?? activeThread.conversation?.id;
       const socket = socketRef.current;
       if (!convId || !socket || !socket.connected) return;
       socket.emit(isTyping ? "typing:start" : "typing:stop", {
         conversationId: convId,
       });
     },
-    [activeThread]
+    [activeThread, currentUser?.id, selectedContext]
   );
 
   const reconnectSocket = useCallback(() => {
@@ -1267,48 +1716,42 @@ export function useMenteeChat({
     socket.connect();
   }, []);
 
-  const activeConvId = activeThread?.conversation?.id ?? "";
-  const activePagination = activeConvId
-    ? paginationByConv[activeConvId] ?? {
-        hasMore: false,
-        nextCursor: null,
-        loading: false,
-      }
-    : { hasMore: false, nextCursor: null, loading: false };
-
-  const unreadByMode = useMemo(() => {
-    const sum = (items: Array<{ unreadCount?: number }>) =>
-      items.reduce((acc, item) => acc + (item.unreadCount ?? 0), 0);
-    return {
-      mentee: sum(mentors),
-      owner: sum(ownerProjects.flatMap((p) => p.members)),
-      mentor: sum(mentorProjects.flatMap((p) => p.assignees)),
-      direct: sum(directConversations),
-    };
-  }, [mentors, ownerProjects, mentorProjects, directConversations]);
+  const activeConvIds = activeThread
+    ? activeThread.sources
+        .map((s) => s.conversation?.id)
+        .filter((id): id is string => Boolean(id))
+    : [];
+  const activeConvId = activeConvIds[0] ?? "";
+  const activePagination =
+    activeConvIds.length > 0
+      ? {
+          hasMore: activeConvIds.some((cid) => paginationByConv[cid]?.hasMore),
+          nextCursor:
+            activeConvIds
+              .map((cid) => paginationByConv[cid]?.nextCursor)
+              .find(Boolean) ?? null,
+          loading: activeConvIds.some((cid) => paginationByConv[cid]?.loading),
+        }
+      : { hasMore: false, nextCursor: null, loading: false };
 
   return {
     currentUser,
-    workspaceMode,
-    switchWorkspaceMode,
     mentors,
     projects,
     ownerProjects,
     mentorProjects,
     directConversations,
     openTabs,
-    closedModeThreads,
+    closedThreads,
     activeThread,
     activeTabKey,
     selectedContext,
     loading,
     loadError,
     chatError,
-    sending,
     connectionStatus,
     activePagination,
-    unreadByMode,
-    isPeerTyping: Boolean(activeConvId && typingByConv[activeConvId]),
+    isPeerTyping: activeConvIds.some((cid) => Boolean(typingByConv[cid])),
     clearChatError: () => setChatError(null),
     refetchChat: fetchInitialChat,
     selectThreadTab,
@@ -1316,8 +1759,10 @@ export function useMenteeChat({
     selectTaskContext,
     loadOlderMessages,
     sendMessage,
+    retryMessage,
     emitTyping,
     reconnectSocket,
+    makeContactKey,
     makeOwnerKey,
     makeMentorKey,
     makeDirectKey,

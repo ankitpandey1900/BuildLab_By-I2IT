@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { canManageProject } from "@/lib/project-access";
+import { canManageProject, resolveTaskMentorId } from "@/lib/project-access";
 
 const createTaskSchema = z.object({
   title: z.string().trim().min(3).max(120),
@@ -11,6 +11,7 @@ const createTaskSchema = z.object({
   difficulty: z.enum(["beginner", "intermediate", "advanced"]).default("beginner"),
   role: z.string().trim().max(80).optional(),
   suggestedFiles: z.array(z.string().trim().min(1).max(100)).max(10).default([]),
+  mentorId: z.union([z.string().trim().min(1), z.literal(""), z.null()]).optional(),
 });
 
 async function getProjectWithAuth(projectId: string) {
@@ -29,9 +30,12 @@ async function getProjectWithAuth(projectId: string) {
 
 export async function GET(_: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const db = prisma as any;
-  const tasks = await db.projectTask.findMany({
+  const tasks = await prisma.projectTask.findMany({
     where: { projectId: id },
+    include: {
+      mentor: { select: { id: true, name: true, image: true } },
+      assignee: { select: { id: true, name: true, image: true } },
+    },
     orderBy: { createdAt: "desc" },
   });
   return NextResponse.json(tasks);
@@ -45,13 +49,25 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     return NextResponse.json({ message: "Only project maintainers or owners can add tasks." }, { status: 403 });
   }
 
-  const parsed = createTaskSchema.safeParse(await request.json());
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json({ message: "Invalid task details." }, { status: 400 });
+  }
+
+  const parsed = createTaskSchema.safeParse(rawBody);
   if (!parsed.success) {
     return NextResponse.json({ message: "Invalid task details." }, { status: 400 });
   }
 
-  const db = prisma as any;
-  const task = await db.projectTask.create({
+  const mentorResolution = await resolveTaskMentorId(id, authRes.project.ownerId, parsed.data.mentorId);
+  if ("error" in mentorResolution) {
+    return NextResponse.json({ message: mentorResolution.error }, { status: 400 });
+  }
+  const { mentorId } = mentorResolution;
+
+  const task = await prisma.projectTask.create({
     data: {
       projectId: id,
       title: parsed.data.title,
@@ -59,6 +75,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       difficulty: parsed.data.difficulty,
       role: parsed.data.role || null,
       suggestedFiles: JSON.stringify(parsed.data.suggestedFiles),
+      mentorId,
+    },
+    include: {
+      mentor: {
+        select: { id: true, name: true, image: true },
+      },
     },
   });
 
@@ -67,7 +89,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       actorId: authRes.session.user.id,
       action: "project.task_created",
       target: task.id,
-      metadata: { projectId: id, title: task.title },
+      metadata: { projectId: id, title: task.title, mentorId },
     },
   });
 

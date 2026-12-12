@@ -78,6 +78,10 @@ export interface ChatMessageDTO {
   taskId: string | null;
   readAt?: string | null;
   createdAt: string;
+  pending?: boolean;
+  delivered?: boolean;
+  failed?: boolean;
+  errorMessage?: string;
 }
 
 export interface ChatConversationSummaryDTO {
@@ -138,6 +142,7 @@ export interface ChatOwnerProjectDTO {
   name: string;
   slug: string;
   members: ChatParticipantConversationDTO[];
+  tasks?: ChatSidebarTaskDTO[];
 }
 
 export interface ChatMentorProjectDTO {

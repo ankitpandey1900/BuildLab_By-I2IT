@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { canManageProject } from "@/lib/project-access";
+import { canManageProject, resolveTaskMentorId } from "@/lib/project-access";
 
 const updateTaskSchema = z.object({
   title: z.string().trim().min(3).max(120).optional(),
@@ -12,6 +12,7 @@ const updateTaskSchema = z.object({
   status: z.enum(["open", "in_progress", "resolved"]).optional(),
   role: z.string().trim().max(80).optional(),
   suggestedFiles: z.array(z.string().trim().min(1).max(100)).max(10).optional(),
+  mentorId: z.union([z.string().trim().min(1), z.literal(""), z.null()]).optional(),
 });
 
 async function getProjectTaskAuth(projectId: string, taskId: string) {
@@ -44,17 +45,37 @@ export async function PATCH(
     return NextResponse.json({ message: "Only maintainers or project owners can update tasks." }, { status: 403 });
   }
 
-  const parsed = updateTaskSchema.safeParse(await request.json());
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json({ message: "Invalid task updates." }, { status: 400 });
+  }
+
+  const parsed = updateTaskSchema.safeParse(rawBody);
   if (!parsed.success) {
     return NextResponse.json({ message: "Invalid task updates." }, { status: 400 });
   }
 
-  const db = prisma as any;
-  const updated = await db.projectTask.update({
+  let resolvedMentorId: string | undefined;
+  if (parsed.data.mentorId !== undefined) {
+    const mentorResolution = await resolveTaskMentorId(id, authRes.project.ownerId, parsed.data.mentorId);
+    if ("error" in mentorResolution) {
+      return NextResponse.json({ message: mentorResolution.error }, { status: 400 });
+    }
+    resolvedMentorId = mentorResolution.mentorId;
+  }
+
+  const { mentorId: _ignoredMentorId, ...restData } = parsed.data;
+  const updated = await prisma.projectTask.update({
     where: { id: taskId },
     data: {
-      ...parsed.data,
+      ...restData,
       suggestedFiles: parsed.data.suggestedFiles ? JSON.stringify(parsed.data.suggestedFiles) : undefined,
+      ...(resolvedMentorId !== undefined ? { mentorId: resolvedMentorId } : {}),
+    },
+    include: {
+      mentor: { select: { id: true, name: true, image: true } },
     },
   });
 

@@ -94,10 +94,11 @@ export async function POST(
 
     const io = getChatSocketServer();
     if (io) {
-      io.to(`conversation:${result.conversationId}`).emit(
-        "message:received",
-        result.message
-      );
+      io.to([
+        `conversation:${result.conversationId}`,
+        `user:${result.recipientId}`,
+        `user:${session.user.id}`,
+      ]).emit("message:received", result.message);
     }
 
     return NextResponse.json(

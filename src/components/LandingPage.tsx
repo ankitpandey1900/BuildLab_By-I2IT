@@ -31,18 +31,21 @@ import {
   Clock
 } from 'lucide-react';
 import { Project } from '@/types';
-import { Icon } from '@iconify/react';
 import { LandingHeader } from './LandingHeader';
 import { TechBadge } from './ui/TechBadge';
 import { Spotlight } from './ui/spotlight';
 import { getMaturityColor } from '@/lib/utils';
 
 const GitLogo: React.FC<{ className?: string }> = ({ className = "w-4 h-4" }) => (
-  <Icon icon="simple-icons:git" className={`${className} text-[#F05138]`} />
+  <svg viewBox="0 0 24 24" aria-hidden="true" className={`${className} text-[#F05138] fill-current`}>
+    <path d="M23.546 10.93L13.067.452a1.55 1.55 0 0 0-2.188 0L8.708 2.627l2.76 2.76a1.838 1.838 0 0 1 2.327 2.341l2.66 2.66a1.838 1.838 0 0 1 1.901 3.044 1.839 1.839 0 0 1-2.599 0 1.842 1.842 0 0 1-.401-2.011l-2.48-2.48v6.53a1.837 1.837 0 0 1 .486 3.012 1.839 1.839 0 0 1-2.6 0 1.838 1.838 0 0 1 0-2.6c.18-.18.396-.315.63-.405V9.02a1.838 1.838 0 0 1-.998-2.41L7.66 3.867.454 11.072a1.55 1.55 0 0 0 0 2.187l10.48 10.48a1.55 1.55 0 0 0 2.187 0l10.425-10.425a1.55 1.55 0 0 0 0-2.184z" />
+  </svg>
 );
 
 const GitHubLogo: React.FC<{ className?: string }> = ({ className = "w-4 h-4" }) => (
-  <Icon icon="simple-icons:github" className={className} />
+  <svg viewBox="0 0 24 24" aria-hidden="true" className={`${className} fill-current`}>
+    <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+  </svg>
 );
 
 interface StudentPerspective {
@@ -512,18 +515,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         />
 
         <div className="max-w-7xl mx-auto px-4 sm:px-6 relative z-10">
-          {/* Hero Header Area with Framer Motion Stagger */}
-          <motion.div
-            initial={{ opacity: 0, y: 18 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.5, ease: "easeOut" }}
-            className="text-center space-y-5 max-w-4xl mx-auto"
-          >
+          {/* Hero Header Area - rendered immediately visible for fast LCP */}
+          <div className="text-center space-y-5 max-w-4xl mx-auto">
             {/* Status Pill with Official Git & GitHub Logos */}
-            <motion.div
-              whileHover={{ scale: 1.02 }}
-              className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] text-[11.5px] text-[var(--text-secondary)] shadow-2xs cursor-default flex-wrap justify-center"
-            >
+            <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] text-[11.5px] text-[var(--text-secondary)] shadow-2xs cursor-default flex-wrap justify-center">
               <span className="flex items-center gap-1.5 text-[var(--text-pure)] font-medium">
                 <GitLogo className="w-3.5 h-3.5 shrink-0" />
                 <span>Real Campus Repos</span>
@@ -538,7 +533,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                 <span>I2IT Campus Verified</span>
               </span>
-            </motion.div>
+            </div>
 
             {/* Main Headline - High-Hook Community Angle with Clean Monochrome Typography */}
             <h1 className="text-3xl sm:text-5xl md:text-6xl font-bold tracking-tight text-[var(--text-pure)] leading-[1.1]">
@@ -555,34 +550,27 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
             {/* Primary Action Buttons */}
             <div className="flex items-center justify-center gap-3 pt-2 flex-wrap">
-              <motion.a
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.98 }}
+              <a
                 href="#projects"
-                className="min-h-11 px-6 py-3 rounded-xl bg-[var(--text-pure)] text-[var(--text-inverse)] text-sm font-semibold inline-flex items-center gap-2 shadow-sm hover:opacity-95 transition-opacity cursor-pointer"
+                className="min-h-11 px-6 py-3 rounded-xl bg-[var(--text-pure)] text-[var(--text-inverse)] text-sm font-semibold inline-flex items-center gap-2 shadow-sm hover:opacity-95 transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
               >
                 <Terminal size={14} />
                 <span>Explore Campus Projects ({initialProjects.length})</span>
-              </motion.a>
+              </a>
 
-              <motion.div whileHover={{ scale: 1.02 }} whileTap={{ scale: 0.98 }}>
-                <Link
-                  href={isAuthenticated ? "/dashboard" : "/sign-up"}
-                  className="min-h-11 px-6 py-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] hover:border-[var(--border-hover)] hover:text-[var(--text-pure)] text-sm font-medium inline-flex items-center gap-2 transition-all cursor-pointer"
-                >
-                  <GitHubLogo className="w-3.5 h-3.5 shrink-0" />
-                  <span>{isAuthenticated ? "Open Workspace" : "Join Community"}</span>
-                  <ArrowRight size={14} className="text-[var(--text-tertiary)]" />
-                </Link>
-              </motion.div>
+              <Link
+                href={isAuthenticated ? "/dashboard" : "/sign-up"}
+                className="min-h-11 px-6 py-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)] hover:border-[var(--border-hover)] hover:text-[var(--text-pure)] text-sm font-medium inline-flex items-center gap-2 transition-all duration-150 hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
+              >
+                <GitHubLogo className="w-3.5 h-3.5 shrink-0" />
+                <span>{isAuthenticated ? "Open Workspace" : "Join Community"}</span>
+                <ArrowRight size={14} className="text-[var(--text-tertiary)]" />
+              </Link>
             </div>
 
             {/* Quick Git Clone Snippet */}
             <div className="pt-1 flex justify-center">
-              <motion.div
-                whileHover={{ borderColor: "var(--border-hover)" }}
-                className="inline-flex min-h-11 items-center gap-2.5 px-3.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs sm:text-[13px] font-mono text-[var(--text-secondary)] shadow-2xs"
-              >
+              <div className="inline-flex min-h-11 items-center gap-2.5 px-3.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-[var(--border-hover)] transition-colors text-xs sm:text-[13px] font-mono text-[var(--text-secondary)] shadow-2xs">
                 <GitLogo className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate max-w-[190px] sm:max-w-none">git clone https://github.com/college-dev/i2it-community</span>
                 <button
@@ -594,17 +582,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 >
                   {copiedCmd ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
                 </button>
-              </motion.div>
+              </div>
             </div>
-          </motion.div>
+          </div>
 
-          {/* Interactive Hero Showcase / Code Preview Card */}
-          <motion.div
-            initial={{ opacity: 0, y: 24 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.6, delay: 0.15, ease: "easeOut" }}
-            className="mt-10 sm:mt-12 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-default)] shadow-xl overflow-hidden"
-          >
+          {/* Interactive Hero Showcase / Code Preview Card - rendered immediately visible for fast LCP */}
+          <div className="mt-10 sm:mt-12 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-default)] shadow-xl overflow-hidden">
             {/* Terminal Window Header Bar */}
             <div className="px-4 sm:px-6 py-3.5 bg-[var(--bg-surface-elevated)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-4">
               <div className="flex items-center gap-2">
@@ -728,7 +711,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 )}
               </AnimatePresence>
             </div>
-          </motion.div>
+          </div>
 
           {/* Social Proof Stats Strip - Enhanced Engineering Telemetry */}
           <div className="mt-12 sm:mt-14 pt-7 sm:pt-8 border-t border-[var(--border-subtle)]">
@@ -875,7 +858,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       </section>
 
       {/* Featured Projects Showcase */}
-      <section id="projects" className="py-16 sm:py-24 border-b border-[var(--border-subtle)]">
+      <section id="projects" className="landing-deferred-section py-16 sm:py-24 border-b border-[var(--border-subtle)]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-8">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div>
@@ -1073,7 +1056,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       </section>
 
       {/* Redesigned Bento Workflow Section (Upgraded from Plain 01/02/03 Boxes) */}
-      <section id="workflow" className="py-16 sm:py-20 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+      <section id="workflow" className="landing-deferred-section py-16 sm:py-20 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-10 sm:space-y-12">
 
           {/* Section Header */}
@@ -1149,7 +1132,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       </section>
 
       {/* Student Perspectives & Verified Work Floating Infinite Stream */}
-      <section className="py-20 sm:py-28 border-b border-[var(--border-subtle)] relative overflow-hidden bg-[var(--bg-canvas)]">
+      <section className="landing-deferred-section py-20 sm:py-28 border-b border-[var(--border-subtle)] relative overflow-hidden bg-[var(--bg-canvas)]">
         {/* Ambient Subtle Glow */}
         <div className="max-w-6xl mx-auto px-4 sm:px-6 space-y-12 relative z-10">
           {/* Section Header */}
@@ -1310,7 +1293,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       </section>
 
       {/* Guidelines & FAQ Section with Framer Motion Accordion */}
-      <section id="faq" className="py-16 sm:py-24 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+      <section id="faq" className="landing-deferred-section py-16 sm:py-24 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
         <div className="max-w-3xl mx-auto px-4 sm:px-6 space-y-8">
           <div className="text-center space-y-2">
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-secondary)]">
@@ -1364,7 +1347,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       </section>
 
       {/* Final Call to Action */}
-      <section className="py-20 sm:py-28 text-center relative overflow-hidden">
+      <section className="landing-deferred-section py-20 sm:py-28 text-center relative overflow-hidden">
         <div className="max-w-2xl mx-auto px-4 sm:px-6 space-y-6">
           <h2 className="text-3xl sm:text-4xl font-extrabold text-[var(--text-pure)] tracking-tight">
             Ready to ship real code this semester?
@@ -1394,6 +1377,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <img
               src="/icon.webp"
               alt="BuildLab"
+              width={20}
+              height={20}
+              loading="lazy"
+              decoding="async"
               className="w-5 h-5 rounded-sm object-contain shrink-0"
             />
             <span className="leading-relaxed">BuildLab by I2IT • Hope Foundation&apos;s International Institute of Information Technology, Pune</span>

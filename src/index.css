@@ -43,3 +43,60 @@
   }
 }
 
+
+/* Chat message bubbles: WCAG AA contrast (>= 4.5:1) across Dark, Light, and Eye Protect */
+:root,
+[data-theme="dark"] {
+  --chat-sent-bg: #1e40af;
+  --chat-sent-text: #ffffff;
+  --chat-sent-meta: #dbeafe;
+  --chat-sent-context: #dbeafe;
+  --chat-sent-seen: #67e8f9;
+  --chat-recv-bg: #1f2026;
+  --chat-recv-text: #f4f4f5;
+  --chat-recv-meta: #b4b4c0;
+  --chat-recv-sender: #93c5fd;
+}
+
+[data-theme="light"] {
+  --chat-sent-bg: #1d4ed8;
+  --chat-sent-text: #ffffff;
+  --chat-sent-meta: #eff6ff;
+  --chat-sent-context: #eff6ff;
+  --chat-sent-seen: #a5f3fc;
+  --chat-recv-bg: #ebedf0;
+  --chat-recv-text: #111827;
+  --chat-recv-meta: #4b5563;
+  --chat-recv-sender: #1e40af;
+}
+
+[data-theme="amber"],
+[data-theme="eye protect"],
+[data-theme="eye-protect"] {
+  --chat-sent-bg: #9a3412;
+  --chat-sent-text: #fffaf0;
+  --chat-sent-meta: #ffedd5;
+  --chat-sent-context: #fde68a;
+  --chat-sent-seen: #a5f3fc;
+  --chat-recv-bg: #232220;
+  --chat-recv-text: #f5f5f4;
+  --chat-recv-meta: #d6d3d1;
+  --chat-recv-sender: #fdba74;
+}
+
+/* Self-hosted next/font variables across all themes */
+:root,
+[data-theme="dark"],
+[data-theme="light"],
+[data-theme="amber"],
+[data-theme="eye protect"],
+[data-theme="eye-protect"] {
+  --font-sans: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+}
+
+/* Defer layout and paint work for below-the-fold sections */
+.landing-deferred-section {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 600px;
+}

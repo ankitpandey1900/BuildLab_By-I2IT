@@ -44,7 +44,7 @@ export const ChatPageClient: React.FC<ChatPageClientProps> = ({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#09090b] text-[#f4f4f5]">
+    <div className="h-screen overflow-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Header
         currentTab="chat"
         setCurrentTab={() => {
@@ -61,6 +61,7 @@ export const ChatPageClient: React.FC<ChatPageClientProps> = ({
       />
 
       <MenteeChatWorkspace
+        currentUserId={currentUser.id}
         initialMentorId={initialMentorId}
         initialProjectId={initialProjectId}
         initialWorkspaceMode={initialWorkspaceMode}

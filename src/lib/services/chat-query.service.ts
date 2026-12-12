@@ -1,11 +1,10 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { BadRequestError, UnauthorizedError } from "@/lib/errors";
+import { BadRequestError, ForbiddenError, UnauthorizedError } from "@/lib/errors";
 import {
   authorizeConversationAccess,
   isMissingChatSchemaError,
   normalizeChatScope,
-  verifyOpenSharedTaskEligibility,
 } from "@/lib/services/chat-authorization.service";
 import { getOnlineUserIds } from "@/lib/services/chat-socket.service";
 import {
@@ -16,11 +15,12 @@ import {
   ChatParticipantConversationDTO,
   ChatSidebarProjectDTO,
   ChatSidebarTaskDTO,
+  ChatUserSummary,
   InitialChatDataDTO,
   OPEN_TASK_STATUSES,
 } from "@/lib/services/chat-types";
 
-interface LatestMessageRow {
+interface LatestMessageWithUnreadRow {
   id: string;
   conversationId: string;
   senderId: string;
@@ -30,6 +30,7 @@ interface LatestMessageRow {
   taskId: string | null;
   readAt: Date | null;
   createdAt: Date;
+  unreadCount: number;
 }
 
 interface ConversationBrief {
@@ -41,7 +42,39 @@ interface ConversationBrief {
   lastMessageAt: Date | null;
 }
 
-const INITIAL_MESSAGE_LIMIT = 10;
+const INITIAL_MESSAGE_LIMIT = 20;
+
+function toSidebarTask(task: {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  projectId: string;
+  assignee: { id: string; name: string; image: string | null } | null;
+  mentor: { id: string; name: string; image: string | null } | null;
+}): ChatSidebarTaskDTO {
+  return {
+    id: task.id,
+    title: task.title,
+    description: task.description,
+    status: task.status,
+    projectId: task.projectId,
+    assignee: task.assignee
+      ? {
+          id: task.assignee.id,
+          name: task.assignee.name,
+          image: task.assignee.image ?? null,
+        }
+      : null,
+    mentor: task.mentor
+      ? {
+          id: task.mentor.id,
+          name: task.mentor.name,
+          image: task.mentor.image ?? null,
+        }
+      : null,
+  };
+}
 
 function toMessageDTO(row: {
   id: string;
@@ -68,44 +101,61 @@ function toMessageDTO(row: {
 }
 
 /**
- * Fetches latest 10 non-deleted messages per conversation in a single query
- * (no N+1 loop), returning messages sorted oldest -> newest within each bucket.
+ * Fetches latest 10 non-deleted messages and total unread counts across all
+ * conversations belonging to `viewerId` in one combined SQL query.
  */
-async function fetchLatestMessagesByConversation(
-  conversationIds: string[]
-): Promise<Map<string, ChatMessageDTO[]>> {
-  const result = new Map<string, ChatMessageDTO[]>();
-  if (conversationIds.length === 0) {
-    return result;
-  }
+async function fetchLatestMessagesAndUnreadsForUser(
+  viewerId: string
+): Promise<{
+  messagesByConv: Map<string, ChatMessageDTO[]>;
+  unreadByConv: Map<string, number>;
+}> {
+  const messagesByConv = new Map<string, ChatMessageDTO[]>();
+  const unreadByConv = new Map<string, number>();
 
   try {
-    const rows = await prisma.$queryRaw<LatestMessageRow[]>`
-      SELECT "id", "conversationId", "senderId", "content", "type", "projectId", "taskId", "readAt", "createdAt"
-      FROM (
+    const rows = await prisma.$queryRaw<LatestMessageWithUnreadRow[]>`
+      WITH user_convs AS (
+        SELECT "id"
+        FROM "Conversation"
+        WHERE "mentorId" = ${viewerId} OR "menteeId" = ${viewerId}
+      ),
+      msg_base AS (
         SELECT
-          "id",
-          "conversationId",
-          "senderId",
-          "content",
-          "type",
-          "projectId",
-          "taskId",
-          "readAt",
-          "createdAt",
-          ROW_NUMBER() OVER (PARTITION BY "conversationId" ORDER BY "createdAt" DESC, "id" DESC) AS rn
-        FROM "ChatMessage"
-        WHERE "conversationId" IN (${Prisma.join(conversationIds)})
-          AND "deletedAt" IS NULL
-      ) ranked
-      WHERE ranked.rn <= ${INITIAL_MESSAGE_LIMIT}
-      ORDER BY ranked."createdAt" ASC, ranked."id" ASC
+          m."id",
+          m."conversationId",
+          m."senderId",
+          m."content",
+          m."type",
+          m."projectId",
+          m."taskId",
+          m."readAt",
+          m."createdAt",
+          ROW_NUMBER() OVER (
+            PARTITION BY m."conversationId"
+            ORDER BY m."createdAt" DESC, m."id" DESC
+          ) AS rn,
+          COUNT(*) FILTER (WHERE m."senderId" <> ${viewerId} AND m."readAt" IS NULL)
+            OVER (PARTITION BY m."conversationId")::int AS "unreadCount"
+        FROM "ChatMessage" m
+        INNER JOIN user_convs c ON c."id" = m."conversationId"
+        WHERE m."deletedAt" IS NULL
+      )
+      SELECT
+        "id", "conversationId", "senderId", "content", "type",
+        "projectId", "taskId", "readAt", "createdAt", "unreadCount"
+      FROM msg_base
+      WHERE rn <= ${INITIAL_MESSAGE_LIMIT}
+      ORDER BY "createdAt" ASC, "id" ASC
     `;
 
     for (const row of rows) {
-      const list = result.get(row.conversationId) ?? [];
+      const list = messagesByConv.get(row.conversationId) ?? [];
       list.push(toMessageDTO(row));
-      result.set(row.conversationId, list);
+      messagesByConv.set(row.conversationId, list);
+      if (!unreadByConv.has(row.conversationId)) {
+        unreadByConv.set(row.conversationId, row.unreadCount);
+      }
     }
   } catch (error) {
     if (!isMissingChatSchemaError(error)) {
@@ -113,74 +163,250 @@ async function fetchLatestMessagesByConversation(
     }
   }
 
-  return result;
+  return { messagesByConv, unreadByConv };
 }
 
 /**
- * Computes unread incoming message counts per conversation in a single grouped query.
+ * Builds the unified GET /api/chat payload for Mentee, Mentor, Owner, and Direct threads
+ * using a single parallel batch of queries instead of sequential section waterfalls.
  */
-async function fetchUnreadCountsByConversation(
-  conversationIds: string[],
-  viewerId: string
-): Promise<Map<string, number>> {
-  const counts = new Map<string, number>();
-  if (conversationIds.length === 0) {
-    return counts;
+export async function getInitialChatPayload(
+  authenticatedUserId: string,
+  requestedMentorId?: string | null,
+  sessionUser?: ChatUserSummary | null
+): Promise<InitialChatDataDTO> {
+  if (requestedMentorId && requestedMentorId === authenticatedUserId) {
+    throw new ForbiddenError("Cannot open a mentor conversation with yourself.");
   }
+
+  let currentUser: ChatUserSummary | null = sessionUser ?? null;
+  let openTasks: Array<{
+    id: string;
+    title: string;
+    description: string;
+    status: string;
+    projectId: string;
+    project: { id: string; name: string };
+    assignee: { id: string; name: string; image: string | null } | null;
+    mentor: { id: string; name: string; image: string | null } | null;
+  }> = [];
+  let myProjects: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    ownerId: string;
+    members: Array<{
+      role: string;
+      user: { id: string; name: string; image: string | null };
+    }>;
+    tasks: Array<{
+      id: string;
+      title: string;
+      description: string;
+      status: string;
+      projectId: string;
+      assigneeId: string | null;
+      mentorId: string | null;
+      assignee: { id: string; name: string; image: string | null } | null;
+      mentor: { id: string; name: string; image: string | null } | null;
+    }>;
+  }> = [];
+  let allUserConversations: Array<
+    ConversationBrief & {
+      mentor: { id: string; name: string; image: string | null };
+      project: {
+        id: string;
+        name: string;
+        archivedAt: Date | null;
+        ownerId: string;
+        members: Array<{ role: string }>;
+        tasks: Array<{
+          assigneeId: string | null;
+          mentorId: string | null;
+          status: string;
+        }>;
+      } | null;
+    }
+  > = [];
+  let messageData: {
+    messagesByConv: Map<string, ChatMessageDTO[]>;
+    unreadByConv: Map<string, number>;
+  } = {
+    messagesByConv: new Map(),
+    unreadByConv: new Map(),
+  };
 
   try {
-    const grouped = await prisma.chatMessage.groupBy({
-      by: ["conversationId"],
-      where: {
-        conversationId: { in: conversationIds },
-        senderId: { not: viewerId },
-        readAt: null,
-        deletedAt: null,
-      },
-      _count: {
-        _all: true,
-      },
-    });
+    const [fetchedUser, fetchedOpenTasks, fetchedProjects, fetchedConvs, fetchedMsgData] =
+      await Promise.all([
+        currentUser
+          ? Promise.resolve(currentUser)
+          : prisma.user.findUnique({
+              where: { id: authenticatedUserId },
+              select: { id: true, name: true, image: true },
+            }),
+        prisma.projectTask.findMany({
+          where: {
+            assigneeId: authenticatedUserId,
+            mentorId: { not: null },
+            status: { in: [...OPEN_TASK_STATUSES] },
+            project: { archivedAt: null },
+          },
+          select: {
+            id: true,
+            title: true,
+            description: true,
+            status: true,
+            projectId: true,
+            project: { select: { id: true, name: true } },
+            assignee: { select: { id: true, name: true, image: true } },
+            mentor: { select: { id: true, name: true, image: true } },
+          },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        }),
+        prisma.project.findMany({
+          where: {
+            archivedAt: null,
+            OR: [
+              { ownerId: authenticatedUserId },
+              {
+                tasks: {
+                  some: {
+                    mentorId: authenticatedUserId,
+                    status: { in: [...OPEN_TASK_STATUSES] },
+                  },
+                },
+              },
+            ],
+          },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            ownerId: true,
+            members: {
+              where: { userId: { not: authenticatedUserId } },
+              select: {
+                role: true,
+                user: { select: { id: true, name: true, image: true } },
+              },
+              orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            },
+            tasks: {
+              where: {
+                OR: [
+                  { assigneeId: { not: null } },
+                  { mentorId: authenticatedUserId },
+                ],
+              },
+              select: {
+                id: true,
+                title: true,
+                description: true,
+                status: true,
+                projectId: true,
+                assigneeId: true,
+                mentorId: true,
+                assignee: { select: { id: true, name: true, image: true } },
+                mentor: { select: { id: true, name: true, image: true } },
+              },
+              orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+            },
+          },
+          orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+        }),
+        prisma.conversation.findMany({
+          where: {
+            OR: [
+              { mentorId: authenticatedUserId },
+              { menteeId: authenticatedUserId },
+            ],
+          },
+          select: {
+            id: true,
+            mentorId: true,
+            menteeId: true,
+            projectId: true,
+            scope: true,
+            lastMessageAt: true,
+            mentor: { select: { id: true, name: true, image: true } },
+            project: {
+              select: {
+                id: true,
+                name: true,
+                archivedAt: true,
+                ownerId: true,
+                members: {
+                  where: { userId: authenticatedUserId },
+                  select: { role: true },
+                },
+                tasks: {
+                  where: {
+                    OR: [
+                      { assigneeId: authenticatedUserId },
+                      { status: { in: [...OPEN_TASK_STATUSES] } },
+                    ],
+                  },
+                  select: {
+                    assigneeId: true,
+                    mentorId: true,
+                    status: true,
+                  },
+                },
+              },
+            },
+          },
+          orderBy: [{ lastMessageAt: "desc" }, { createdAt: "desc" }],
+        }),
+        fetchLatestMessagesAndUnreadsForUser(authenticatedUserId),
+      ]);
 
-    for (const entry of grouped) {
-      counts.set(entry.conversationId, entry._count._all);
-    }
+    currentUser = fetchedUser
+      ? { id: fetchedUser.id, name: fetchedUser.name, image: fetchedUser.image ?? null }
+      : null;
+    openTasks = fetchedOpenTasks;
+    myProjects = fetchedProjects;
+    allUserConversations = fetchedConvs;
+    messageData = fetchedMsgData;
   } catch (error) {
-    if (!isMissingChatSchemaError(error)) {
-      throw error;
+    if (isMissingChatSchemaError(error)) {
+      if (!currentUser) {
+        currentUser = await prisma.user.findUnique({
+          where: { id: authenticatedUserId },
+          select: { id: true, name: true, image: true },
+        });
+      }
+      if (!currentUser) {
+        throw new UnauthorizedError("User account not found.");
+      }
+      if (requestedMentorId) {
+        throw new ForbiddenError("Chat is unavailable: no active shared task.");
+      }
+      console.warn(
+        "Chat schema tables/columns are missing in the current database. Returning empty workspace."
+      );
+      return {
+        currentUser: {
+          id: currentUser.id,
+          name: currentUser.name,
+          image: currentUser.image ?? null,
+        },
+        selectedMentorId: null,
+        mentors: [],
+        projects: [],
+        ownerProjects: [],
+        mentorProjects: [],
+        directConversations: [],
+      };
     }
+    throw error;
   }
 
-  return counts;
-}
+  if (!currentUser) {
+    throw new UnauthorizedError("User account not found.");
+  }
 
-/**
- * Discovers eligible MENTEE_MENTOR peers & open tasks for the caller as mentee.
- */
-async function loadMenteeSectionData(
-  authenticatedUserId: string,
-  requestedMentorId?: string | null
-) {
-  const openTasks = await prisma.projectTask.findMany({
-    where: {
-      assigneeId: authenticatedUserId,
-      mentorId: { not: null },
-      status: { in: [...OPEN_TASK_STATUSES] },
-      project: { archivedAt: null },
-    },
-    select: {
-      id: true,
-      title: true,
-      description: true,
-      status: true,
-      projectId: true,
-      project: { select: { id: true, name: true } },
-      assignee: { select: { id: true, name: true, image: true } },
-      mentor: { select: { id: true, name: true, image: true } },
-    },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-  });
-
+  // Group Mentee tasks & mentors
   const mentorMap = new Map<string, { id: string; name: string; image: string | null }>();
   const projectMap = new Map<string, ChatSidebarProjectDTO>();
 
@@ -205,25 +431,11 @@ async function loadMenteeSectionData(
       projectMap.set(task.project.id, projectEntry);
     }
 
-    projectEntry.tasks.push({
-      id: task.id,
-      title: task.title,
-      description: task.description,
-      status: task.status,
-      projectId: task.projectId,
-      assignee: task.assignee
-        ? {
-            id: task.assignee.id,
-            name: task.assignee.name,
-            image: task.assignee.image ?? null,
-          }
-        : null,
-      mentor: {
-        id: task.mentor.id,
-        name: task.mentor.name,
-        image: task.mentor.image ?? null,
-      },
-    });
+    projectEntry.tasks.push(toSidebarTask(task));
+  }
+
+  if (requestedMentorId && !mentorMap.has(requestedMentorId)) {
+    throw new ForbiddenError("Chat is unavailable: no active shared task.");
   }
 
   const targetMentorIds = Array.from(mentorMap.keys());
@@ -233,346 +445,81 @@ async function loadMenteeSectionData(
     );
   }
 
-  let conversations: ConversationBrief[] = [];
-  if (targetMentorIds.length > 0) {
-    conversations = await prisma.conversation.findMany({
-      where: {
-        scope: "MENTEE_MENTOR",
-        menteeId: authenticatedUserId,
-        mentorId: { in: targetMentorIds },
-      },
-      select: {
-        id: true,
-        mentorId: true,
-        menteeId: true,
-        projectId: true,
-        scope: true,
-        lastMessageAt: true,
-      },
-    });
-  }
-
-  return {
-    mentorMap,
-    targetMentorIds,
-    projects: Array.from(projectMap.values()),
-    conversationByMentor: new Map(conversations.map((c) => [c.mentorId, c])),
-  };
-}
-
-/**
- * Loads active projects owned by the caller along with all accepted project members
- * and any existing PROJECT_OWNER conversations.
- */
-async function loadOwnerSectionData(authenticatedUserId: string) {
-  const ownedProjects = await prisma.project.findMany({
-    where: {
-      ownerId: authenticatedUserId,
-      archivedAt: null,
-    },
-    select: {
-      id: true,
-      name: true,
-      slug: true,
-      members: {
-        where: { userId: { not: authenticatedUserId } },
-        select: {
-          role: true,
-          user: {
-            select: { id: true, name: true, image: true },
-          },
-        },
-        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      },
-    },
-    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
-  });
-
-  const ownedProjectIds = ownedProjects.map((p) => p.id);
-  let ownerConversations: ConversationBrief[] = [];
-  if (ownedProjectIds.length > 0) {
-    ownerConversations = await prisma.conversation.findMany({
-      where: {
-        scope: "PROJECT_OWNER",
-        mentorId: authenticatedUserId,
-        projectId: { in: ownedProjectIds },
-      },
-      select: {
-        id: true,
-        mentorId: true,
-        menteeId: true,
-        projectId: true,
-        scope: true,
-        lastMessageAt: true,
-      },
-    });
-  }
-
-  const convByProjectMember = new Map<string, ConversationBrief>();
-  for (const conv of ownerConversations) {
-    if (!conv.projectId) continue;
-    convByProjectMember.set(`${conv.projectId}:${conv.menteeId}`, conv);
-  }
-
-  return { ownedProjects, convByProjectMember };
-}
-
-/**
- * Loads unarchived projects where the caller mentors at least one OPEN task,
- * together with EVERY task assignee in those projects (regardless of shared task).
- */
-async function loadMentorSectionData(authenticatedUserId: string) {
-  const mentoredProjects = await prisma.project.findMany({
-    where: {
-      archivedAt: null,
-      tasks: {
-        some: {
-          mentorId: authenticatedUserId,
-          status: { in: [...OPEN_TASK_STATUSES] },
-        },
-      },
-    },
-    select: {
-      id: true,
-      name: true,
-      slug: true,
-      tasks: {
-        where: {
-          OR: [
-            { assigneeId: { not: null } },
-            { mentorId: authenticatedUserId },
-          ],
-        },
-        select: {
-          id: true,
-          title: true,
-          description: true,
-          status: true,
-          projectId: true,
-          assigneeId: true,
-          mentorId: true,
-          assignee: { select: { id: true, name: true, image: true } },
-          mentor: { select: { id: true, name: true, image: true } },
-        },
-        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-      },
-    },
-    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
-  });
-
-  const mentoredProjectIds = mentoredProjects.map((p) => p.id);
-  const allAssigneeIds = Array.from(
-    new Set(
-      mentoredProjects.flatMap((p) =>
-        p.tasks
-          .map((t) => t.assigneeId)
-          .filter((id): id is string => Boolean(id && id !== authenticatedUserId))
-      )
+  const ownedProjectRows = myProjects.filter(
+    (p) => p.ownerId === authenticatedUserId
+  );
+  const mentoredProjectRows = myProjects.filter((p) =>
+    p.tasks.some(
+      (t) =>
+        t.mentorId === authenticatedUserId &&
+        (OPEN_TASK_STATUSES as readonly string[]).includes(t.status)
     )
   );
 
-  let projectMentorConvs: ConversationBrief[] = [];
-  let sharedMentorConvs: ConversationBrief[] = [];
-
-  if (mentoredProjectIds.length > 0 && allAssigneeIds.length > 0) {
-    [projectMentorConvs, sharedMentorConvs] = await Promise.all([
-      prisma.conversation.findMany({
-        where: {
-          scope: "PROJECT_MENTOR",
-          mentorId: authenticatedUserId,
-          projectId: { in: mentoredProjectIds },
-          menteeId: { in: allAssigneeIds },
-        },
-        select: {
-          id: true,
-          mentorId: true,
-          menteeId: true,
-          projectId: true,
-          scope: true,
-          lastMessageAt: true,
-        },
-      }),
-      prisma.conversation.findMany({
-        where: {
-          scope: "MENTEE_MENTOR",
-          mentorId: authenticatedUserId,
-          menteeId: { in: allAssigneeIds },
-        },
-        select: {
-          id: true,
-          mentorId: true,
-          menteeId: true,
-          projectId: true,
-          scope: true,
-          lastMessageAt: true,
-        },
-      }),
-    ]);
-  }
-
+  // Partition unified conversations list in memory (zero extra DB round-trips)
+  const conversationByMentor = new Map<string, ConversationBrief>();
+  const convByProjectMember = new Map<string, ConversationBrief>();
   const projectMentorByKey = new Map<string, ConversationBrief>();
-  for (const conv of projectMentorConvs) {
-    if (!conv.projectId) continue;
-    projectMentorByKey.set(`${conv.projectId}:${conv.menteeId}`, conv);
-  }
+  const sharedMentorByAssignee = new Map<string, ConversationBrief>();
+  const directCandidates: typeof allUserConversations = [];
 
-  const sharedMentorByAssignee = new Map<string, ConversationBrief>(
-    sharedMentorConvs.map((conv) => [conv.menteeId, conv])
-  );
+  for (const conv of allUserConversations) {
+    if (conv.scope === "MENTEE_MENTOR") {
+      if (conv.menteeId === authenticatedUserId && mentorMap.has(conv.mentorId)) {
+        conversationByMentor.set(conv.mentorId, conv);
+      } else if (conv.mentorId === authenticatedUserId) {
+        sharedMentorByAssignee.set(conv.menteeId, conv);
+      }
+      continue;
+    }
 
-  return {
-    mentoredProjects,
-    projectMentorByKey,
-    sharedMentorByAssignee,
-  };
-}
-
-/**
- * Loads active PROJECT_OWNER and PROJECT_MENTOR conversations where the caller
- * is the receiving member/assignee (`menteeId === authenticatedUserId`), verified live
- * against ownership/membership and project open-task eligibility.
- */
-async function loadDirectParticipantConversations(authenticatedUserId: string) {
-  const candidates = await prisma.conversation.findMany({
-    where: {
-      menteeId: authenticatedUserId,
-      scope: { in: ["PROJECT_OWNER", "PROJECT_MENTOR"] },
-      project: { archivedAt: null },
-    },
-    select: {
-      id: true,
-      mentorId: true,
-      menteeId: true,
-      projectId: true,
-      scope: true,
-      lastMessageAt: true,
-      mentor: { select: { id: true, name: true, image: true } },
-      project: {
-        select: {
-          id: true,
-          name: true,
-          ownerId: true,
-          members: {
-            where: { userId: authenticatedUserId },
-            select: { role: true },
-          },
-          tasks: {
-            where: {
-              OR: [
-                { assigneeId: authenticatedUserId },
-                { status: { in: [...OPEN_TASK_STATUSES] } },
-              ],
-            },
-            select: {
-              assigneeId: true,
-              mentorId: true,
-              status: true,
-            },
-          },
-        },
-      },
-    },
-    orderBy: [{ lastMessageAt: "desc" }, { createdAt: "desc" }],
-  });
-
-  return candidates.filter((conv) => {
-    if (!conv.project || !conv.projectId) return false;
     if (conv.scope === "PROJECT_OWNER") {
-      return (
+      if (conv.mentorId === authenticatedUserId && conv.projectId) {
+        convByProjectMember.set(`${conv.projectId}:${conv.menteeId}`, conv);
+      } else if (
+        conv.menteeId === authenticatedUserId &&
+        conv.project &&
+        conv.projectId &&
+        conv.project.archivedAt === null &&
         conv.project.ownerId === conv.mentorId &&
         conv.project.members.length > 0
-      );
+      ) {
+        directCandidates.push(conv);
+      }
+      continue;
     }
+
     if (conv.scope === "PROJECT_MENTOR") {
-      const mentorHasOpenTask = conv.project.tasks.some(
-        (t) =>
-          t.mentorId === conv.mentorId &&
-          (OPEN_TASK_STATUSES as readonly string[]).includes(t.status)
-      );
-      const callerIsAssignee = conv.project.tasks.some(
-        (t) => t.assigneeId === authenticatedUserId
-      );
-      return mentorHasOpenTask && callerIsAssignee;
+      if (conv.mentorId === authenticatedUserId && conv.projectId) {
+        projectMentorByKey.set(`${conv.projectId}:${conv.menteeId}`, conv);
+      } else if (
+        conv.menteeId === authenticatedUserId &&
+        conv.project &&
+        conv.projectId &&
+        conv.project.archivedAt === null
+      ) {
+        const mentorHasOpenTask = conv.project.tasks.some(
+          (t) =>
+            t.mentorId === conv.mentorId &&
+            (OPEN_TASK_STATUSES as readonly string[]).includes(t.status)
+        );
+        const callerIsAssignee = conv.project.tasks.some(
+          (t) => t.assigneeId === authenticatedUserId
+        );
+        if (mentorHasOpenTask && callerIsAssignee) {
+          directCandidates.push(conv);
+        }
+      }
     }
-    return false;
-  });
-}
-
-/**
- * Builds the unified GET /api/chat payload for Mentee, Mentor, Owner, and Direct threads.
- * Preserves existing mentee-to-mentor task-based behavior while extending owner and mentor views.
- */
-export async function getInitialChatPayload(
-  authenticatedUserId: string,
-  requestedMentorId?: string | null
-): Promise<InitialChatDataDTO> {
-  const currentUser = await prisma.user.findUnique({
-    where: { id: authenticatedUserId },
-    select: { id: true, name: true, image: true },
-  });
-
-  if (!currentUser) {
-    throw new UnauthorizedError("User account not found.");
   }
 
-  if (requestedMentorId) {
-    await verifyOpenSharedTaskEligibility(authenticatedUserId, requestedMentorId);
-  }
-
-  let menteeData;
-  let ownerData;
-  let mentorData;
-  let directCandidates;
-
-  try {
-    [menteeData, ownerData, mentorData, directCandidates] = await Promise.all([
-      loadMenteeSectionData(authenticatedUserId, requestedMentorId),
-      loadOwnerSectionData(authenticatedUserId),
-      loadMentorSectionData(authenticatedUserId),
-      loadDirectParticipantConversations(authenticatedUserId),
-    ]);
-  } catch (error) {
-    if (isMissingChatSchemaError(error)) {
-      console.warn(
-        "Chat schema tables/columns are missing in the current database. Returning empty workspace."
-      );
-      return {
-        currentUser: {
-          id: currentUser.id,
-          name: currentUser.name,
-          image: currentUser.image ?? null,
-        },
-        selectedMentorId: null,
-        mentors: [],
-        projects: [],
-        ownerProjects: [],
-        mentorProjects: [],
-        directConversations: [],
-      };
-    }
-    throw error;
-  }
-
-  // Collect all unique conversation IDs for two batched queries (messages + unread counts)
-  const allConvIds = new Set<string>();
-  for (const conv of menteeData.conversationByMentor.values()) allConvIds.add(conv.id);
-  for (const conv of ownerData.convByProjectMember.values()) allConvIds.add(conv.id);
-  for (const conv of mentorData.projectMentorByKey.values()) allConvIds.add(conv.id);
-  for (const conv of mentorData.sharedMentorByAssignee.values()) allConvIds.add(conv.id);
-  for (const conv of directCandidates) allConvIds.add(conv.id);
-
-  const uniqueConvIds = Array.from(allConvIds);
-  const [messagesByConv, unreadByConv] = await Promise.all([
-    fetchLatestMessagesByConversation(uniqueConvIds),
-    fetchUnreadCountsByConversation(uniqueConvIds, authenticatedUserId),
-  ]);
-
+  const { messagesByConv, unreadByConv } = messageData;
   const onlineUserIds = getOnlineUserIds();
 
   // Assemble Mentee tabs
-  const mentors: ChatMentorTabDTO[] = menteeData.targetMentorIds.map((mentorId) => {
-    const mentor = menteeData.mentorMap.get(mentorId)!;
-    const conv = menteeData.conversationByMentor.get(mentorId) ?? null;
+  const mentors: ChatMentorTabDTO[] = targetMentorIds.map((mentorId) => {
+    const mentor = mentorMap.get(mentorId)!;
+    const conv = conversationByMentor.get(mentorId) ?? null;
 
     return {
       id: mentor.id,
@@ -593,12 +540,12 @@ export async function getInitialChatPayload(
   });
 
   // Assemble Owner projects & members
-  const ownerProjects: ChatOwnerProjectDTO[] = ownerData.ownedProjects.map((project) => ({
+  const ownerProjects: ChatOwnerProjectDTO[] = ownedProjectRows.map((project) => ({
     id: project.id,
     name: project.name,
     slug: project.slug,
     members: project.members.map((member) => {
-      const conv = ownerData.convByProjectMember.get(`${project.id}:${member.user.id}`) ?? null;
+      const conv = convByProjectMember.get(`${project.id}:${member.user.id}`) ?? null;
       return {
         id: member.user.id,
         name: member.user.name,
@@ -620,10 +567,11 @@ export async function getInitialChatPayload(
         messages: conv ? messagesByConv.get(conv.id) ?? [] : [],
       };
     }),
+    tasks: project.tasks.map(toSidebarTask),
   }));
 
   // Assemble Mentor projects & every assignee in each project (not filtered by shared task)
-  const mentorProjects: ChatMentorProjectDTO[] = mentorData.mentoredProjects.map((project) => {
+  const mentorProjects: ChatMentorProjectDTO[] = mentoredProjectRows.map((project) => {
     const assigneeMap = new Map<
       string,
       {
@@ -638,27 +586,7 @@ export async function getInitialChatPayload(
     const sidebarTasks: ChatSidebarTaskDTO[] = [];
 
     for (const task of project.tasks) {
-      sidebarTasks.push({
-        id: task.id,
-        title: task.title,
-        description: task.description,
-        status: task.status,
-        projectId: task.projectId,
-        assignee: task.assignee
-          ? {
-              id: task.assignee.id,
-              name: task.assignee.name,
-              image: task.assignee.image ?? null,
-            }
-          : null,
-        mentor: task.mentor
-          ? {
-              id: task.mentor.id,
-              name: task.mentor.name,
-              image: task.mentor.image ?? null,
-            }
-          : null,
-      });
+      sidebarTasks.push(toSidebarTask(task));
 
       if (!task.assignee || task.assignee.id === authenticatedUserId) continue;
 
@@ -693,9 +621,9 @@ export async function getInitialChatPayload(
       assigneeMap.values()
     ).map((entry) => {
       const projectScopedConv =
-        mentorData.projectMentorByKey.get(`${project.id}:${entry.id}`) ?? null;
+        projectMentorByKey.get(`${project.id}:${entry.id}`) ?? null;
       const sharedConv = entry.hasSharedOpenTask
-        ? mentorData.sharedMentorByAssignee.get(entry.id) ?? null
+        ? sharedMentorByAssignee.get(entry.id) ?? null
         : null;
       const conv = projectScopedConv ?? sharedConv;
       const resolvedScope = projectScopedConv
@@ -767,7 +695,7 @@ export async function getInitialChatPayload(
     },
     selectedMentorId: requestedMentorId ?? null,
     mentors,
-    projects: menteeData.projects,
+    projects: Array.from(projectMap.values()),
     ownerProjects,
     mentorProjects,
     directConversations,
@@ -789,45 +717,56 @@ export async function getConversationMessagesPage(
   nextCursor: string | null;
   hasMore: boolean;
 }> {
-  await authorizeConversationAccess(conversationId, authenticatedUserId);
-
   const safeLimit = Math.min(Math.max(1, limit), 50);
 
-  if (cursor) {
-    const cursorMsg = await prisma.chatMessage.findFirst({
+  const [authResult, cursorResult, pageResult] = await Promise.allSettled([
+    authorizeConversationAccess(conversationId, authenticatedUserId),
+    cursor
+      ? prisma.chatMessage.findFirst({
+          where: {
+            id: cursor,
+            conversationId,
+            deletedAt: null,
+          },
+          select: { id: true },
+        })
+      : Promise.resolve({ id: "__none__" }),
+    prisma.chatMessage.findMany({
       where: {
-        id: cursor,
         conversationId,
         deletedAt: null,
       },
-      select: { id: true },
-    });
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: safeLimit + 1,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      select: {
+        id: true,
+        conversationId: true,
+        senderId: true,
+        content: true,
+        type: true,
+        projectId: true,
+        taskId: true,
+        readAt: true,
+        createdAt: true,
+      },
+    }),
+  ]);
 
-    if (!cursorMsg) {
-      throw new BadRequestError("Invalid pagination cursor for this conversation.");
-    }
+  if (authResult.status === "rejected") {
+    throw authResult.reason;
+  }
+  if (cursorResult.status === "rejected") {
+    throw cursorResult.reason;
+  }
+  if (cursor && !cursorResult.value) {
+    throw new BadRequestError("Invalid pagination cursor for this conversation.");
+  }
+  if (pageResult.status === "rejected") {
+    throw pageResult.reason;
   }
 
-  const fetchedDesc = await prisma.chatMessage.findMany({
-    where: {
-      conversationId,
-      deletedAt: null,
-    },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: safeLimit + 1,
-    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-    select: {
-      id: true,
-      conversationId: true,
-      senderId: true,
-      content: true,
-      type: true,
-      projectId: true,
-      taskId: true,
-      readAt: true,
-      createdAt: true,
-    },
-  });
+  const fetchedDesc = pageResult.value;
 
   const hasMore = fetchedDesc.length > safeLimit;
   const pageDesc = hasMore ? fetchedDesc.slice(0, safeLimit) : fetchedDesc;

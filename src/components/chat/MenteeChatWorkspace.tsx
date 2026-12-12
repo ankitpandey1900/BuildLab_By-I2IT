@@ -19,6 +19,7 @@ import { ConversationMessages } from "@/components/chat/ConversationMessages";
 import { MessageComposer } from "@/components/chat/MessageComposer";
 
 interface MenteeChatWorkspaceProps {
+  currentUserId?: string | null;
   initialMentorId?: string | null;
   initialProjectId?: string | null;
   initialWorkspaceMode?: ChatWorkspaceMode | null;
@@ -26,6 +27,7 @@ interface MenteeChatWorkspaceProps {
 }
 
 export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
+  currentUserId = null,
   initialMentorId = null,
   initialProjectId = null,
   initialWorkspaceMode = null,
@@ -35,25 +37,21 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
 
   const {
     currentUser,
-    workspaceMode,
-    switchWorkspaceMode,
     mentors,
     projects,
     ownerProjects,
     mentorProjects,
     directConversations,
     openTabs,
-    closedModeThreads,
+    closedThreads,
     activeThread,
     activeTabKey,
     selectedContext,
     loading,
     loadError,
     chatError,
-    sending,
     connectionStatus,
     activePagination,
-    unreadByMode,
     isPeerTyping,
     clearChatError,
     refetchChat,
@@ -62,61 +60,32 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
     selectTaskContext,
     loadOlderMessages,
     sendMessage,
+    retryMessage,
     emitTyping,
     reconnectSocket,
   } = useMenteeChat({
+    currentUserId,
     initialMentorId,
     initialProjectId,
     initialWorkspaceMode,
   });
 
-  const hasModeItems =
-    workspaceMode === "owner"
-      ? ownerProjects.some((p) => p.members.length > 0)
-      : workspaceMode === "mentor"
-      ? mentorProjects.some((p) => p.assignees.length > 0)
-      : workspaceMode === "direct"
-      ? directConversations.length > 0
-      : mentors.length > 0 && projects.length > 0;
+  const hasAnyConversations =
+    mentors.length > 0 ||
+    projects.length > 0 ||
+    ownerProjects.some((p) => p.members.length > 0) ||
+    mentorProjects.some((p) => p.assignees.length > 0) ||
+    directConversations.length > 0;
 
-  const isEmptyState = !loading && !loadError && !hasModeItems;
-
-  const availableTabs: Array<{
-    mode: ChatWorkspaceMode;
-    label: string;
-    unread: number;
-  }> = [
-    { mode: "mentee", label: "Mentee", unread: unreadByMode.mentee },
-    ...(mentorProjects.length > 0 || workspaceMode === "mentor"
-      ? [{ mode: "mentor" as const, label: "Mentor", unread: unreadByMode.mentor }]
-      : []),
-    ...(ownerProjects.length > 0 || workspaceMode === "owner"
-      ? [{ mode: "owner" as const, label: "Owner", unread: unreadByMode.owner }]
-      : []),
-    ...(directConversations.length > 0 || workspaceMode === "direct"
-      ? [{ mode: "direct" as const, label: "Team", unread: unreadByMode.direct }]
-      : []),
-  ];
-
-  const headerTitle =
-    workspaceMode === "owner"
-      ? "Owner Chat"
-      : workspaceMode === "mentor"
-      ? "Mentor Workspace"
-      : workspaceMode === "direct"
-      ? "Team Messages"
-      : "Mentor Chat";
+  const isEmptyState = !loading && !loadError && !hasAnyConversations;
 
   const renderStatusPill = () => {
     if (loading || connectionStatus === "idle") {
       return (
-        <div className="bg-[#18181b] border border-[#29292f] h-[26px] px-3 rounded-[13px] flex items-center justify-center shrink-0">
-          <span className="text-[11px] font-medium text-[#a1a1aa] whitespace-nowrap">
-            {loading
-              ? "Loading..."
-              : workspaceMode === "mentee"
-              ? "○ No task assigned"
-              : "○ No active workspace"}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] h-7 px-3 rounded-full flex items-center gap-2 shrink-0">
+          <span className="size-2 rounded-full bg-[var(--text-tertiary)] shrink-0" />
+          <span className="text-xs font-medium text-[var(--text-secondary)] whitespace-nowrap">
+            {loading ? "Loading" : "Inactive"}
           </span>
         </div>
       );
@@ -124,9 +93,10 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
 
     if (connectionStatus === "connected") {
       return (
-        <div className="bg-[#10251d] h-[26px] px-3 rounded-[13px] flex items-center justify-center shrink-0">
-          <span className="text-[11px] font-medium text-[#6ee7b7] whitespace-nowrap">
-            ● &nbsp;Connected
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] h-7 px-3 rounded-full flex items-center gap-2 shrink-0">
+          <span className="size-2 rounded-full bg-emerald-500 shrink-0" />
+          <span className="text-xs font-medium text-[var(--text-primary)] whitespace-nowrap">
+            Connected
           </span>
         </div>
       );
@@ -138,19 +108,25 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
           type="button"
           onClick={reconnectSocket}
           title="Socket.IO unavailable on this server; messages send via HTTP API"
-          className="bg-[#1b1b22] border border-[#332a43] h-[26px] px-3 rounded-[13px] flex items-center gap-1.5 text-[11px] font-medium text-[#c4b5fd] hover:border-[#514166] cursor-pointer shrink-0"
+          className="bg-[var(--bg-surface)] border border-[var(--border-default)] hover:border-[var(--border-hover)] h-7 px-3 rounded-full flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer shrink-0"
         >
-          <span>● &nbsp;HTTP Mode · Retry WS</span>
+          <span className="size-2 rounded-full bg-amber-500 shrink-0" />
+          <span>HTTP fallback · Retry</span>
         </button>
       );
     }
 
-    if (connectionStatus === "connecting" || connectionStatus === "reconnecting") {
+    if (
+      connectionStatus === "connecting" ||
+      connectionStatus === "reconnecting"
+    ) {
       return (
-        <div className="bg-amber-500/10 border border-amber-500/20 h-[26px] px-3 rounded-[13px] flex items-center justify-center shrink-0">
-          <span className="text-[11px] font-medium text-amber-300 whitespace-nowrap">
-            ● &nbsp;
-            {connectionStatus === "reconnecting" ? "Reconnecting..." : "Connecting..."}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] h-7 px-3 rounded-full flex items-center gap-2 shrink-0">
+          <span className="size-2 rounded-full bg-amber-500 shrink-0" />
+          <span className="text-xs font-medium text-[var(--text-secondary)] whitespace-nowrap">
+            {connectionStatus === "reconnecting"
+              ? "Reconnecting"
+              : "Connecting"}
           </span>
         </div>
       );
@@ -160,90 +136,44 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
       <button
         type="button"
         onClick={reconnectSocket}
-        className="bg-rose-500/10 border border-rose-500/25 h-[26px] px-3 rounded-[13px] flex items-center gap-1.5 text-[11px] font-medium text-rose-400 hover:bg-rose-500/20 cursor-pointer shrink-0"
+        className="bg-rose-500/10 border border-rose-500/30 h-7 px-3 rounded-full flex items-center gap-1.5 text-xs font-medium text-[var(--accent-red)] hover:bg-rose-500/20 transition-colors cursor-pointer shrink-0"
       >
-        <WifiOff size={11} />
+        <WifiOff size={14} strokeWidth={1.5} />
         <span>Disconnected · Retry</span>
       </button>
     );
   };
 
-  const emptyCopy =
-    workspaceMode === "owner"
-      ? {
-          title: "No project members to chat with",
-          body: "Once contributors or maintainers join a project you own, all members appear here grouped by project regardless of task status.",
-        }
-      : workspaceMode === "mentor"
-      ? {
-          title: "No mentored project assignees",
-          body: "Projects where you mentor at least one open task appear here along with every task assignee in those projects.",
-        }
-      : workspaceMode === "direct"
-      ? {
-          title: "No team conversations yet",
-          body: "Messages initiated by project owners or project mentors appear here automatically.",
-        }
-      : {
-          title: "No task assigned",
-          body: "You have no open project tasks assigned with a mentor yet. Once a project maintainer assigns you to an open task with a mentor, your chat workspace will connect automatically.",
-        };
-
   return (
     <div
-      className={`bg-[#09090b] text-[#f4f4f5] flex flex-col ${
-        embedded ? "h-[78vh] min-h-[540px]" : "flex-1 min-h-[calc(100vh-68px)]"
+      className={`bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col overflow-hidden ${
+        embedded ? "h-[78vh] min-h-[540px]" : "flex-1 min-h-0"
       }`}
     >
       {/* Workspace header */}
-      <div className="bg-[#09090b] border-b border-[#202027] px-[24px] py-[14px] flex flex-wrap items-center justify-between gap-[12px] shrink-0">
-        <div className="min-w-0 flex flex-col gap-[4px]">
-          <span className="text-[11px] text-[#a1a1aa] truncate">
-            BuildLab Chat &nbsp;/&nbsp; Multi-project workspace
-          </span>
-          <h1 className="text-[22px] font-semibold text-[#f4f4f5] leading-tight">
-            {headerTitle}
+      <div className="bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-6 py-3 flex items-center justify-between gap-3 shrink-0">
+        <div className="min-w-0">
+          <h1 className="text-lg font-semibold text-[var(--text-primary)] leading-tight">
+            Chat
           </h1>
+          <p className="text-xs text-[var(--text-tertiary)] truncate mt-0.5">
+            Project and mentorship conversations
+          </p>
         </div>
 
-        <div className="flex items-center gap-3 flex-wrap">
-          {availableTabs.length > 1 && (
-            <div className="inline-flex items-center p-1 rounded-[9px] bg-[#111114] border border-[#29292f] gap-1">
-              {availableTabs.map((tab) => {
-                const isSelected = workspaceMode === tab.mode;
-                return (
-                  <button
-                    key={tab.mode}
-                    type="button"
-                    onClick={() => switchWorkspaceMode(tab.mode)}
-                    className={`h-[26px] px-3 rounded-[6px] text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                      isSelected
-                        ? "bg-[#22202b] border border-[#49405e] text-[#f4f4f5]"
-                        : "text-[#a1a1aa] hover:text-[#f4f4f5] border border-transparent"
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    {tab.unread > 0 && (
-                      <span className="min-w-[16px] h-[16px] px-1 rounded-full bg-[#8b5cf6] text-white text-[9px] font-semibold flex items-center justify-center">
-                        {tab.unread > 9 ? "9+" : tab.unread}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {renderStatusPill()}
-        </div>
+        {renderStatusPill()}
       </div>
 
       {/* Loading state */}
       {loading && (
         <div className="flex-1 flex items-center justify-center p-8">
-          <div className="flex flex-col items-center gap-3 text-[#a1a1aa]">
-            <Loader2 size={24} className="animate-spin text-[#8b5cf6]" />
-            <p className="text-xs">Loading chat workspaces...</p>
+          <div className="flex flex-col items-center gap-3 text-[var(--text-secondary)]">
+            <Loader2
+              size={24}
+              strokeWidth={1.5}
+              className="animate-spin text-[var(--accent-primary)]"
+            />
+            <p className="text-xs">Loading conversations</p>
           </div>
         </div>
       )}
@@ -251,45 +181,52 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
       {/* Initial load error state */}
       {!loading && loadError && (
         <div className="flex-1 flex items-center justify-center p-8">
-          <div className="max-w-md w-full rounded-xl border border-rose-500/25 bg-[#111114] p-6 text-center space-y-4">
-            <AlertCircle size={28} className="mx-auto text-rose-400" />
+          <div className="max-w-md w-full rounded-[var(--radius-lg)] border border-rose-500/30 bg-[var(--bg-surface)] p-6 text-center space-y-4">
+            <AlertCircle
+              size={24}
+              strokeWidth={1.5}
+              className="mx-auto text-[var(--accent-red)]"
+            />
             <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-[#f4f4f5]">
-                Unable to open Chat
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Unable to load chat
               </h2>
-              <p className="text-xs text-[#a1a1aa] leading-relaxed">{loadError}</p>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                {loadError}
+              </p>
             </div>
             <button
               type="button"
               onClick={() => void refetchChat()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#24212e] border border-[#514166] text-xs font-medium text-[#c4b5fd] hover:opacity-90 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[var(--radius-sm)] bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] hover:border-[var(--border-hover)] text-xs font-medium text-[var(--text-primary)] transition-colors cursor-pointer"
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={14} strokeWidth={1.5} />
               <span>Try again</span>
             </button>
           </div>
         </div>
       )}
 
-      {/* Empty state for current mode */}
+      {/* Empty state */}
       {isEmptyState && (
         <div className="flex-1 flex items-center justify-center p-8">
-          <div className="max-w-md w-full rounded-xl border border-[#29292f] bg-[#111114] p-6 text-center space-y-3">
-            <div className="size-11 mx-auto rounded-full bg-[#211b31] border border-[#44335e] flex items-center justify-center text-[#c4b5fd]">
-              <MessageSquareOff size={20} />
+          <div className="max-w-md w-full rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 text-center space-y-3">
+            <div className="size-10 mx-auto rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] flex items-center justify-center text-[var(--text-secondary)]">
+              <MessageSquareOff size={18} strokeWidth={1.5} />
             </div>
-            <h2 className="text-sm font-semibold text-[#f4f4f5]">
-              {emptyCopy.title}
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              No active conversations
             </h2>
-            <p className="text-xs text-[#a1a1aa] leading-relaxed">
-              {emptyCopy.body}
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              Conversations appear here once you have an open assigned task with
+              a mentor, mentor a project, or collaborate on a project you own.
             </p>
             <button
               type="button"
               onClick={() => void refetchChat()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18181b] border border-[#29292f] text-xs text-[#c4c4cc] hover:text-[#f4f4f5] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-hover)] transition-colors cursor-pointer"
             >
-              <RefreshCw size={12} />
+              <RefreshCw size={14} strokeWidth={1.5} />
               <span>Check again</span>
             </button>
           </div>
@@ -300,32 +237,23 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
       {!loading && !loadError && !isEmptyState && currentUser && (
         <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
           <ChatSidebar
-            workspaceMode={workspaceMode}
+            activeThread={activeThread}
             projects={projects}
             ownerProjects={ownerProjects}
             mentorProjects={mentorProjects}
-            directConversations={directConversations}
-            activeTabKey={activeTabKey}
             selectedContext={selectedContext}
             currentUserId={currentUser.id}
             onSelectTask={selectTaskContext}
-            onSelectThread={selectThreadTab}
             collapsed={sidebarCollapsed}
             onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           />
 
-          <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#09090b]">
+          <section className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[var(--bg-canvas)]">
             <MentorTabsBar
               openTabs={openTabs}
-              closedEligibleThreads={closedModeThreads}
+              closedEligibleThreads={closedThreads}
               activeTabKey={activeTabKey}
-              emptyAddTitle={
-                workspaceMode === "owner"
-                  ? "Project Members"
-                  : workspaceMode === "mentor"
-                  ? "Project Assignees"
-                  : "Eligible Mentors"
-              }
+              emptyAddTitle="Contacts"
               onSelectThread={selectThreadTab}
               onCloseTab={closeThreadTab}
             />
@@ -334,7 +262,7 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
               <>
                 <ConversationHeader
                   activeThread={activeThread}
-                  switcherThreads={[...openTabs, ...closedModeThreads]}
+                  switcherThreads={[...openTabs, ...closedThreads]}
                   connectionStatus={connectionStatus}
                   hasContextSelected={Boolean(selectedContext)}
                   hasMoreHistory={activePagination.hasMore}
@@ -358,6 +286,7 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
                   onClearContext={() => selectTaskContext(null)}
                   onLoadOlder={() => void loadOlderMessages()}
                   onDismissError={clearChatError}
+                  onRetryMessage={(msg) => void retryMessage(msg)}
                 />
 
                 <MessageComposer
@@ -367,18 +296,17 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
                     connectionStatus !== "connected" &&
                     connectionStatus !== "http"
                   }
-                  sending={sending}
                   onSend={sendMessage}
                   onTypingChange={emitTyping}
                 />
               </>
             ) : (
-              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
-                <p className="text-sm font-medium text-[#f4f4f5]">
-                  All conversation tabs are closed
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2">
+                <p className="text-sm font-medium text-[var(--text-primary)]">
+                  No open tabs
                 </p>
-                <p className="text-xs text-[#71717a]">
-                  Select a contact using the + tab button above or from the sidebar.
+                <p className="text-xs text-[var(--text-tertiary)]">
+                  Open a contact tab using + above to continue chatting.
                 </p>
               </div>
             )}

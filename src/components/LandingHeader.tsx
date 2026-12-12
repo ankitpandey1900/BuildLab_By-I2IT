@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { motion } from "framer-motion";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -27,12 +26,13 @@ export const LandingHeader: React.FC<LandingHeaderProps> = ({
     <header className="sticky top-0 z-50 bg-[var(--header-bg)] backdrop-blur-md border-b border-[var(--border-subtle)] transition-colors">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
         <Link href="/" className="flex items-center gap-3 cursor-pointer group min-w-0">
-          <motion.img
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
+          <img
             src="/icon.webp"
             alt="BuildLab"
-            className="w-[36px] h-[36px] rounded-lg object-contain shrink-0 shadow-sm"
+            width={36}
+            height={36}
+            decoding="async"
+            className="w-[36px] h-[36px] rounded-lg object-contain shrink-0 shadow-sm transition-transform duration-150 group-hover:scale-105 active:scale-95"
           />
           <div className="flex flex-col min-w-0">
             <div className="flex items-center gap-1.5">

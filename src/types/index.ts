@@ -15,6 +15,8 @@ export interface ProjectIssue {
   suggestedFiles?: string[];
   assigneeId?: string;
   assignee?: { id: string; name: string; avatarUrl?: string };
+  mentorId?: string;
+  mentor?: { id: string; name: string; avatarUrl?: string };
 }
 export interface OpenRole { role: string; category?: RoleCategory; count: number; description: string; lookingForSkills?: string[]; problems?: ProjectIssue[]; }
 export interface FirstIssue { id: string; title: string; difficulty: 'beginner' | 'intermediate'; issueUrl?: string; tags: string[]; }

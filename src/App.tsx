@@ -1,5 +1,6 @@
 "use client";
 import React, { useState, useMemo } from 'react';
+import dynamic from 'next/dynamic';
 import { 
   Project, 
   StudentProfile, 
@@ -11,18 +12,19 @@ import {
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { ProjectList } from './components/ProjectList';
-import { ProjectDetail } from './components/ProjectDetail';
-import { CollaborationModal } from './components/CollaborationModal';
-import { CreateProjectModal } from './components/CreateProjectModal';
-import { CollaborationInbox } from './components/CollaborationInbox';
-import { SupportReviewerWorkspace } from './components/SupportReviewerWorkspace';
-import { ProfileView } from './components/ProfileView';
-import { StudentVerificationModal } from './components/StudentVerificationModal';
-import { AdminConsole } from './components/AdminConsole';
-import { MentorChatModal } from './components/MentorChatModal';
 import { Check } from 'lucide-react';
 import { authClient } from './lib/auth-client';
 import { canVerifyStudents } from './lib/permissions';
+
+const ProjectDetail = dynamic(() => import('./components/ProjectDetail').then(m => m.ProjectDetail));
+const CollaborationModal = dynamic(() => import('./components/CollaborationModal').then(m => m.CollaborationModal));
+const CreateProjectModal = dynamic(() => import('./components/CreateProjectModal').then(m => m.CreateProjectModal));
+const CollaborationInbox = dynamic(() => import('./components/CollaborationInbox').then(m => m.CollaborationInbox));
+const SupportReviewerWorkspace = dynamic(() => import('./components/SupportReviewerWorkspace').then(m => m.SupportReviewerWorkspace));
+const ProfileView = dynamic(() => import('./components/ProfileView').then(m => m.ProfileView));
+const StudentVerificationModal = dynamic(() => import('./components/StudentVerificationModal').then(m => m.StudentVerificationModal));
+const AdminConsole = dynamic(() => import('./components/AdminConsole').then(m => m.AdminConsole));
+const MentorChatModal = dynamic(() => import('./components/MentorChatModal').then(m => m.MentorChatModal));
 
 const fallbackUser: StudentProfile = {
   id: '',
@@ -450,7 +452,7 @@ export const App: React.FC<AppProps> = ({
     showToast('Project archived.');
   };
 
-  const handleCreateTask = async (projectId: string, task: { title: string; description: string; difficulty: 'beginner' | 'intermediate' | 'advanced'; role?: string; suggestedFiles?: string[] }) => {
+  const handleCreateTask = async (projectId: string, task: { title: string; description: string; difficulty: 'beginner' | 'intermediate' | 'advanced'; role?: string; suggestedFiles?: string[]; mentorId?: string }) => {
     const response = await fetch(`/api/projects/${projectId}/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -470,6 +472,14 @@ export const App: React.FC<AppProps> = ({
       linkedRole: created.role ?? undefined,
       suggestedFiles: task.suggestedFiles ?? [],
       tags: [],
+      mentorId: created.mentorId ?? undefined,
+      mentor: created.mentor
+        ? {
+            id: created.mentor.id,
+            name: created.mentor.name,
+            avatarUrl: created.mentor.image ?? undefined,
+          }
+        : undefined,
     };
     setProjects(prev => prev.map(p => {
       if (p.id === projectId) {
@@ -509,6 +519,44 @@ export const App: React.FC<AppProps> = ({
       return p;
     }));
     showToast(`Task marked as ${newStatus.replace('_', ' ')}.`);
+  };
+
+  const handleUpdateTaskMentor = async (projectId: string, taskId: string, mentorId: string) => {
+    const response = await fetch(`/api/projects/${projectId}/tasks/${taskId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mentorId }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      showToast(data?.message || 'Unable to update task mentor.');
+      return;
+    }
+    setProjects(prev => prev.map(p => {
+      if (p.id === projectId) {
+        const mentorObj = data?.mentor
+          ? { id: data.mentor.id, name: data.mentor.name, avatarUrl: data.mentor.image ?? undefined }
+          : undefined;
+        const updateTask = (t: ProjectIssue): ProjectIssue =>
+          t.id === taskId
+            ? {
+                ...t,
+                mentorId: data?.mentorId ?? mentorId,
+                mentor: mentorObj ?? t.mentor,
+              }
+            : t;
+        return {
+          ...p,
+          tasks: (p.tasks || []).map(updateTask),
+          openRoles: p.openRoles.map(r => ({
+            ...r,
+            problems: (r.problems || []).map(updateTask),
+          })),
+        };
+      }
+      return p;
+    }));
+    showToast(`Task mentor updated${data?.mentor?.name ? ` to ${data.mentor.name}` : ''}.`);
   };
 
   const handleAssignTask = async (projectId: string, taskId: string, assigneeId: string) => {
@@ -606,6 +654,7 @@ export const App: React.FC<AppProps> = ({
               onArchiveProject={handleArchiveProject}
               onCreateTask={handleCreateTask}
               onUpdateTaskStatus={handleUpdateTaskStatus}
+              onUpdateTaskMentor={handleUpdateTaskMentor}
               onAssignTask={handleAssignTask}
               onOpenMentorChat={(p) => setMentorChatProject(p)}
             />
@@ -708,6 +757,10 @@ export const App: React.FC<AppProps> = ({
             <img 
               src="/icon.webp" 
               alt="BuildLab" 
+              width={20}
+              height={20}
+              loading="lazy"
+              decoding="async"
               className="w-5 h-5 rounded-sm object-contain" 
             />
             <span className="text-[var(--text-secondary)] font-medium">BuildLab</span>
@@ -765,16 +818,18 @@ export const App: React.FC<AppProps> = ({
       )}
 
       {/* Student Campus PRN Verification Modal */}
-      <StudentVerificationModal
-        isOpen={isVerificationModalOpen}
-        onClose={() => setIsVerificationModalOpen(false)}
-        currentUser={currentUser}
-        actionBlockedReason={verificationActionReason}
-        onVerificationSubmitted={(updatedData) => {
-          setCurrentUser((prev) => ({ ...prev, ...updatedData }));
-          showToast('Campus PRN submitted. Awaiting admin review.');
-        }}
-      />
+      {isVerificationModalOpen && (
+        <StudentVerificationModal
+          isOpen={isVerificationModalOpen}
+          onClose={() => setIsVerificationModalOpen(false)}
+          currentUser={currentUser}
+          actionBlockedReason={verificationActionReason}
+          onVerificationSubmitted={(updatedData) => {
+            setCurrentUser((prev) => ({ ...prev, ...updatedData }));
+            showToast('Campus PRN submitted. Awaiting admin review.');
+          }}
+        />
+      )}
 
       {/* 1:1 Mentor Consultation Chat Modal */}
       {mentorChatProject && (

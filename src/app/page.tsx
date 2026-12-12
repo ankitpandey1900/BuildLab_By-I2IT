@@ -8,34 +8,40 @@ import { parseList } from "@/lib/project-access";
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const session = await auth.api.getSession({ headers: await headers() });
-
+  const reqHeaders = await headers();
   const db = prisma as any;
-  const rawProjects = await db.project.findMany({
-    where: { 
-      archivedAt: null, 
-      visibility: { in: ["college", "public"] } 
-    },
-    include: {
-      owner: { select: { id: true, name: true, image: true, branchYear: true, emailVerified: true } },
-      members: { include: { user: { select: { id: true, name: true, image: true } } } },
-      tasks: { 
-        orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          title: true,
-          description: true,
-          difficulty: true,
-          status: true,
-          role: true,
-          suggestedFiles: true,
-        },
+  const [session, rawProjects] = await Promise.all([
+    auth.api.getSession({ headers: reqHeaders }),
+    db.project.findMany({
+      where: {
+        archivedAt: null,
+        visibility: { in: ["college", "public"] },
       },
-      _count: { select: { members: true } },
-    },
-    orderBy: { updatedAt: "desc" },
-    take: 12,
-  });
+      include: {
+        owner: { select: { id: true, name: true, image: true, branchYear: true, emailVerified: true } },
+        members: { include: { user: { select: { id: true, name: true, image: true } } } },
+        tasks: {
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            title: true,
+            description: true,
+            difficulty: true,
+            status: true,
+            role: true,
+            suggestedFiles: true,
+            assigneeId: true,
+            assignee: { select: { id: true, name: true, image: true } },
+            mentorId: true,
+            mentor: { select: { id: true, name: true, image: true } },
+          },
+        },
+        _count: { select: { members: true } },
+      },
+      orderBy: { updatedAt: "desc" },
+      take: 12,
+    }),
+  ]);
 
   const directory: Project[] = (rawProjects as any[]).map((project) => {
     const projectTasks = Array.isArray(project.tasks) ? project.tasks : [];
@@ -54,6 +60,14 @@ export default async function HomePage() {
             id: t.assignee.id,
             name: t.assignee.name,
             avatarUrl: t.assignee.image ?? undefined,
+          }
+        : undefined,
+      mentorId: t.mentorId ?? undefined,
+      mentor: t.mentor
+        ? {
+            id: t.mentor.id,
+            name: t.mentor.name,
+            avatarUrl: t.mentor.image ?? undefined,
           }
         : undefined,
     }));

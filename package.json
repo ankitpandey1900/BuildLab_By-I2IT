@@ -14,6 +14,7 @@
     "db:migrate": "node ./node_modules/prisma/build/index.js migrate dev",
     "db:seed": "node ./node_modules/prisma/build/index.js db seed",
     "db:seed:demo-logins": "tsx prisma/seed-demo-logins.ts",
+    "db:seed:chat": "tsx prisma/seed-chat-test.ts",
     "db:studio": "node ./node_modules/prisma/build/index.js studio",
     "db:auth-schema": "auth generate"
   },

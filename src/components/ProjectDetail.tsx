@@ -1,5 +1,5 @@
 import React, { useState, useRef, useMemo} from 'react';
-import { Project, ProjectReadme, StudentProfile, CollaborationRequest } from '../types';
+import { Project, ProjectIssue, ProjectReadme, StudentProfile, CollaborationRequest } from '../types';
 import { 
   ArrowLeft, 
   ExternalLink, 
@@ -48,8 +48,9 @@ interface ProjectDetailProps {
   onUpdateReadme?: (project: Project, updatedReadme: ProjectReadme) => void;
   onUpdateProject?: (projectId: string, updateData: Partial<Project>) => Promise<void>;
   onArchiveProject?: (projectId: string) => Promise<void>;
-  onCreateTask?: (projectId: string, task: { title: string; description: string; difficulty: 'beginner' | 'intermediate' | 'advanced'; role?: string; suggestedFiles?: string[] }) => Promise<void>;
+  onCreateTask?: (projectId: string, task: { title: string; description: string; difficulty: 'beginner' | 'intermediate' | 'advanced'; role?: string; suggestedFiles?: string[]; mentorId?: string }) => Promise<void>;
   onUpdateTaskStatus?: (projectId: string, taskId: string, newStatus: 'open' | 'in_progress' | 'resolved') => Promise<void>;
+  onUpdateTaskMentor?: (projectId: string, taskId: string, mentorId: string) => Promise<void>;
   onAssignTask?: (projectId: string, taskId: string, assigneeId: string) => Promise<void>;
   onOpenMentorChat?: (project: Project) => void;
 }
@@ -68,6 +69,7 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
   onArchiveProject,
   onCreateTask,
   onUpdateTaskStatus,
+  onUpdateTaskMentor,
   onAssignTask,
   onOpenMentorChat
 }) => {
@@ -78,13 +80,6 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
   const maintainerMembers = (project.members || []).filter(
     (m) => m.role?.trim().toLowerCase() === 'maintainer' && m.userId !== project.owner.id
   );
-
-  const assignableMembers = [
-    { id: project.owner.id, name: `${project.owner.name} (Owner)` },
-    ...(project.members || [])
-      .filter((m) => m.userId !== project.owner.id)
-      .map((m) => ({ id: m.userId, name: `${m.user?.name || 'Member'} (${m.role})` })),
-  ];
 
   const [activeTab, setActiveTab] = useState<'roles' | 'readme' | 'setup' | 'support'>('roles');
   const [problemDifficultyFilter, setProblemDifficultyFilter] = useState<'all' | 'beginner' | 'intermediate'>('all');
@@ -119,6 +114,7 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
   const [taskDesc, setTaskDesc] = useState('');
   const [taskDifficulty, setTaskDifficulty] = useState<'beginner' | 'intermediate' | 'advanced'>('beginner');
   const [taskRole, setTaskRole] = useState('');
+  const [taskMentorId, setTaskMentorId] = useState('');
   const [taskFiles, setTaskFiles] = useState('');
   const [isSavingTask, setIsSavingTask] = useState(false);
 
@@ -132,6 +128,7 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
 
   // Task assignment states
   const [assigningTaskId, setAssigningTaskId] = useState<string | null>(null);
+  const [updatingMentorTaskId, setUpdatingMentorTaskId] = useState<string | null>(null);
   const [taskAssignees, setTaskAssignees] = useState<Record<string, { id: string; name: string; avatarUrl?: string }>>({});
   const [taskAssignError, setTaskAssignError] = useState<{ taskId: string; message: string } | null>(null);
   const [taskAssignSuccess, setTaskAssignSuccess] = useState<{ taskId: string; message: string } | null>(null);
@@ -160,7 +157,14 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
           id: m.userId,
           name: m.user?.name || 'Team Member',
           avatarUrl: m.user?.avatarUrl,
-          role: m.role === 'maintainer' ? 'Maintainer' : 'Contributor',
+          role:
+            m.role?.trim().toLowerCase() === 'mentor'
+              ? 'Mentor'
+              : m.role?.trim().toLowerCase() === 'maintainer'
+              ? 'Maintainer'
+              : m.role?.trim().toLowerCase() === 'lead'
+              ? 'Lead'
+              : 'Contributor',
           githubUsername: (m.user as any)?.githubUsername,
           githubUrl: (m.user as any)?.githubUrl || ((m.user as any)?.githubUsername ? `https://github.com/${(m.user as any).githubUsername}` : undefined)
         });
@@ -194,6 +198,180 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
     }
     return null;
   };
+
+  const mentorOptions = useMemo(() => {
+    const rank: Record<string, number> = { mentor: 0, maintainer: 1, lead: 2 };
+    const seen = new Set<string>();
+    const options: { id: string; name: string; roleLabel: string; rank: number }[] = [];
+
+    for (const m of project.members || []) {
+      if (!m.userId || m.userId === project.owner?.id || seen.has(m.userId)) continue;
+      seen.add(m.userId);
+      const rawRole = m.role?.trim().toLowerCase() || 'contributor';
+      const roleLabel =
+        rawRole === 'mentor'
+          ? 'Mentor'
+          : rawRole === 'maintainer'
+          ? 'Maintainer'
+          : rawRole === 'lead'
+          ? 'Lead'
+          : 'Contributor';
+      options.push({
+        id: m.userId,
+        name: m.user?.name || 'Member',
+        roleLabel,
+        rank: rank[rawRole] ?? 3,
+      });
+    }
+
+    return options.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
+  }, [project.members, project.owner?.id]);
+
+  const renderMentorChip = (mentorId?: string, mentor?: { id: string; name: string }) => {
+    const mentorName = mentor?.name || (
+      mentorId
+        ? mentorId === project.owner?.id
+          ? project.owner.name
+          : project.members?.find((m) => m.userId === mentorId)?.user?.name || null
+        : null
+    );
+    if (!mentorName) return null;
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] font-medium"
+        title={`Task mentor: ${mentorName}`}
+      >
+        <ShieldCheck size={11} className="text-emerald-400 shrink-0" />
+        <span className="truncate max-w-[140px]">Mentor: {mentorName}</span>
+      </span>
+    );
+  };
+
+  const renderTaskControls = (
+    task: ProjectIssue,
+    currentAssignee: { id: string; name: string; avatarUrl?: string } | null,
+    collabRole?: string
+  ) => (
+    <div className="flex items-end gap-2 shrink-0 self-start sm:self-auto flex-wrap">
+      {isMaintainer ? (
+        <>
+          <label className="flex flex-col gap-0.5 text-[10px] font-medium text-[var(--text-tertiary)]">
+            <span>Assignee</span>
+            <div className="flex items-center gap-1">
+              <select
+                disabled={assigningTaskId === task.id}
+                value={currentAssignee?.id || ''}
+                onChange={async (e) => {
+                  const val = e.target.value;
+                  if (!val) return;
+                  if (onAssignTask) {
+                    setAssigningTaskId(task.id);
+                    try {
+                      await onAssignTask(project.id, task.id, val);
+                    } finally {
+                      setAssigningTaskId(null);
+                    }
+                  } else {
+                    await handleAssignTask(task.id, val);
+                  }
+                }}
+                className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer outline-none focus:border-blue-500 max-w-[150px]"
+                title="Assign task to an accepted project team member"
+              >
+                <option value="" disabled={Boolean(currentAssignee)}>
+                  {currentAssignee ? 'Reassign...' : 'Assign to...'}
+                </option>
+                {acceptedTeamMembers.map((member) => (
+                  <option key={member.id} value={member.id}>
+                    {member.name} ({member.role})
+                  </option>
+                ))}
+              </select>
+              {assigningTaskId === task.id && (
+                <RefreshCw size={12} className="animate-spin text-blue-400 shrink-0" />
+              )}
+            </div>
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-[10px] font-medium text-[var(--text-tertiary)]">
+            <span>Status</span>
+            <select
+              value={task.status || 'open'}
+              onChange={(e) => onUpdateTaskStatus?.(project.id, task.id, e.target.value as any)}
+              className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer outline-none focus:border-blue-500"
+            >
+              <option value="open">Open</option>
+              <option value="in_progress">In Progress</option>
+              <option value="resolved">Resolved</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-0.5 text-[10px] font-medium text-[var(--text-tertiary)]">
+            <span>Mentor Assigned</span>
+            <div className="flex items-center gap-1">
+              <select
+                disabled={updatingMentorTaskId === task.id}
+                value={task.mentorId || project.owner.id}
+                onChange={async (e) => {
+                  const val = e.target.value;
+                  if (!val || !onUpdateTaskMentor) return;
+                  setUpdatingMentorTaskId(task.id);
+                  try {
+                    await onUpdateTaskMentor(project.id, task.id, val);
+                  } finally {
+                    setUpdatingMentorTaskId(null);
+                  }
+                }}
+                className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer outline-none focus:border-emerald-500 max-w-[165px]"
+                title="Assign task mentor (defaults to project owner)"
+              >
+                <option value={project.owner.id}>
+                  {project.owner.name} (Owner)
+                </option>
+                {mentorOptions.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} ({m.roleLabel})
+                  </option>
+                ))}
+              </select>
+              {updatingMentorTaskId === task.id && (
+                <RefreshCw size={12} className="animate-spin text-emerald-400 shrink-0" />
+              )}
+            </div>
+          </label>
+        </>
+      ) : (
+        <>
+          {task.assigneeId && (
+            <span className="text-[10px] px-2 py-0.5 rounded font-mono font-medium bg-blue-500/10 text-blue-500 border border-blue-500/25 flex items-center gap-1">
+              <Users size={10} />
+              <span>
+                {task.assigneeId === currentUser?.id
+                  ? 'Assigned to you'
+                  : task.assignee?.name ||
+                    (task.assigneeId === project.owner.id
+                      ? project.owner.name
+                      : project.members?.find((m) => m.userId === task.assigneeId)?.user?.name || 'Assigned')}
+              </span>
+            </span>
+          )}
+          {task.status === 'in_progress' ? null : task.status === 'resolved' ? (
+            <span className="text-[10.5px] px-2 py-0.5 rounded font-mono font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/25">
+              Resolved
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm text-[11px] px-2.5 py-1 flex items-center gap-1 cursor-pointer"
+              onClick={() => onRequestCollab(project, collabRole, task.title)}
+            >
+              <span>Claim Task</span>
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
 
   const handleAssignTask = async (taskId: string, assigneeId: string) => {
     if (!assigneeId) return;
@@ -863,6 +1041,9 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                                                 <span className="truncate max-w-[120px]">{currentAssignee.name}</span>
                                               </div>
                                             )}
+
+                                            {/* Mentor Chip */}
+                                            {renderMentorChip(prob.mentorId, prob.mentor)}
                                           </div>
 
                                           <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
@@ -884,98 +1065,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                                           )}
                                         </div>
 
-                                        <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto flex-wrap">
-                                          {/* Task Assignee Selector (Project owners and maintainers) */}
-                                          {isMaintainer && (
-                                            <div className="flex items-center gap-1.5">
-                                              <select
-                                                disabled={assigningTaskId === prob.id}
-                                                value={currentAssignee?.id || ''}
-                                                onChange={(e) => handleAssignTask(prob.id, e.target.value)}
-                                                className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer outline-none focus:border-blue-500 max-w-[140px]"
-                                                title="Assign task to an accepted project team member"
-                                              >
-                                                <option value="">{currentAssignee ? 'Reassign...' : 'Assign to...'}</option>
-                                                {acceptedTeamMembers.map((member) => (
-                                                  <option key={member.id} value={member.id}>
-                                                    {member.name} ({member.role})
-                                                  </option>
-                                                ))}
-                                              </select>
-                                              {assigningTaskId === prob.id && (
-                                                <RefreshCw size={12} className="animate-spin text-blue-400 shrink-0" />
-                                              )}
-                                            </div>
-                                          )}
-
-                                          {prob.assigneeId && (
-                                          <span className="text-[10px] px-2 py-0.5 rounded font-mono font-medium bg-blue-500/10 text-blue-500 border border-blue-500/25 flex items-center gap-1">
-                                            <Users size={10} />
-                                            <span>
-                                              {prob.assigneeId === currentUser?.id
-                                                ? 'Assigned to you'
-                                                : prob.assignee?.name ||
-                                                  (prob.assigneeId === project.owner.id
-                                                    ? project.owner.name
-                                                    : project.members?.find((m) => m.userId === prob.assigneeId)?.user?.name || 'Assigned')}
-                                            </span>
-                                          </span>
-                                        )}
-
-                                        {isMaintainer ? (
-                                            <>
-                                            <select
-                                                value={prob.status || 'open'}
-                                                onChange={(e) => onUpdateTaskStatus?.(project.id, prob.id, e.target.value as any)}
-                                                className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer"
-                                              >
-                                                <option value="open">Status: Open</option>
-                                                <option value="in_progress">Status: In Progress</option>
-                                                <option value="resolved">Status: Resolved</option>
-                                              </select>
-  
-                                            <select
-                                              value={prob.assigneeId || ''}
-                                              disabled={assigningTaskId === prob.id}
-                                              onChange={async (e) => {
-                                                const val = e.target.value;
-                                                if (val) {
-                                                  setAssigningTaskId(prob.id);
-                                                  try {
-                                                    await onAssignTask?.(project.id, prob.id, val);
-                                                  } finally {
-                                                    setAssigningTaskId(null);
-                                                  }
-                                                }
-                                              }}
-                                              className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer"
-                                            >
-                                              <option value="" disabled={Boolean(prob.assigneeId)}>
-                                                {prob.assigneeId ? 'Reassign...' : 'Assign to...'}
-                                              </option>
-                                              {assignableMembers.map((m) => (
-                                                <option key={m.id} value={m.id}>
-                                                  {m.name}
-                                                </option>
-                                              ))}
-                                            </select>
-                                          </>
-                                        ) : (
-                                            prob.status === 'in_progress' ? null : prob.status === 'resolved' ? (
-                                              <span className="text-[10.5px] px-2 py-0.5 rounded font-mono font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/25">
-                                                Resolved
-                                              </span>
-                                            ) : (
-                                              <button
-                                                type="button"
-                                                className="btn btn-primary btn-sm text-[11px] px-2.5 py-1 flex items-center gap-1 cursor-pointer"
-                                                onClick={() => onRequestCollab(project, role.role, prob.title)}
-                                              >
-                                                <span>Claim Task</span>
-                                              </button>
-                                            )
-                                          )}
-                                        </div>
+                                        {renderTaskControls(prob, currentAssignee, role.role)}
                                       </div>
 
                                       {/* Suggested Files & GitHub issue badge */}
@@ -1067,6 +1157,9 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                                           <span className="truncate max-w-[120px]">{currentAssignee.name}</span>
                                         </div>
                                       )}
+
+                                      {/* Mentor Chip */}
+                                      {renderMentorChip(task.mentorId, task.mentor)}
                                     </div>
 
                                     <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">{task.description}</p>
@@ -1086,96 +1179,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                                     )}
                                   </div>
 
-                                  <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto flex-wrap">
-                                    {/* Task Assignee Selector (Project owners and maintainers) */}
-                                    {isMaintainer && (
-                                      <div className="flex items-center gap-1.5">
-                                        <select
-                                          disabled={assigningTaskId === task.id}
-                                          value={currentAssignee?.id || ''}
-                                          onChange={(e) => handleAssignTask(task.id, e.target.value)}
-                                          className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer outline-none focus:border-blue-500 max-w-[140px]"
-                                          title="Assign task to an accepted project team member"
-                                        >
-                                          <option value="">{currentAssignee ? 'Reassign...' : 'Assign to...'}</option>
-                                          {acceptedTeamMembers.map((member) => (
-                                            <option key={member.id} value={member.id}>
-                                              {member.name} ({member.role})
-                                            </option>
-                                          ))}
-                                        </select>
-                                        {assigningTaskId === task.id && (
-                                          <RefreshCw size={12} className="animate-spin text-blue-400 shrink-0" />
-                                        )}
-                                      </div>
-                                    )}
-
-                                    {task.assigneeId && (
-                                    <span className="text-[10px] px-2 py-0.5 rounded font-mono font-medium bg-blue-500/10 text-blue-500 border border-blue-500/25 flex items-center gap-1">
-                                      <Users size={10} />
-                                      <span>
-                                        {task.assigneeId === currentUser?.id
-                                          ? 'Assigned to you'
-                                          : task.assignee?.name ||
-                                            (task.assigneeId === project.owner.id
-                                              ? project.owner.name
-                                              : project.members?.find((m) => m.userId === task.assigneeId)?.user?.name || 'Assigned')}
-                                      </span>
-                                    </span>
-                                  )}
-
-                                  {isMaintainer ? (
-                                      <>
-                                      <select
-                                          value={task.status || 'open'}
-                                          onChange={(e) => onUpdateTaskStatus?.(project.id, task.id, e.target.value as any)}
-                                          className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer"
-                                        >
-                                          <option value="open">Status: Open</option>
-                                          <option value="in_progress">Status: In Progress</option>
-                                          <option value="resolved">Status: Resolved</option>
-                                        </select>
-  
-                                      <select
-                                        value={task.assigneeId || ''}
-                                        disabled={assigningTaskId === task.id}
-                                        onChange={async (e) => {
-                                          const val = e.target.value;
-                                          if (val) {
-                                            setAssigningTaskId(task.id);
-                                            try {
-                                              await onAssignTask?.(project.id, task.id, val);
-                                            } finally {
-                                              setAssigningTaskId(null);
-                                            }
-                                          }
-                                        }}
-                                        className="text-[11px] bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded px-2 py-1 text-[var(--text-primary)] cursor-pointer"
-                                      >
-                                        <option value="" disabled={Boolean(task.assigneeId)}>
-                                          {task.assigneeId ? 'Reassign...' : 'Assign to...'}
-                                        </option>
-                                        {assignableMembers.map((m) => (
-                                          <option key={m.id} value={m.id}>
-                                            {m.name}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    </>
-                                  ) : (
-                                      task.status === 'in_progress' ? null : task.status === 'resolved' ? (
-                                        <span className="text-[10.5px] px-2 py-0.5 rounded font-mono font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/25">Resolved</span>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          className="btn btn-primary btn-sm text-[11px] px-2.5 py-1 flex items-center gap-1 cursor-pointer"
-                                          onClick={() => onRequestCollab(project, undefined, task.title)}
-                                        >
-                                          <span>Claim Task</span>
-                                        </button>
-                                      )
-                                    )}
-                                  </div>
+                                  {renderTaskControls(task, currentAssignee)}
                                 </div>
 
                                 {/* Suggested Files & GitHub issue badge */}
@@ -2002,10 +2006,12 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                     difficulty: taskDifficulty,
                     role: taskRole.trim() || undefined,
                     suggestedFiles: taskFiles.split(',').map(f => f.trim()).filter(Boolean),
+                    mentorId: taskMentorId || undefined,
                   });
                   setTaskTitle('');
                   setTaskDesc('');
                   setTaskRole('');
+                  setTaskMentorId('');
                   setTaskFiles('');
                   setIsAddTaskOpen(false);
                 } finally {
@@ -2063,6 +2069,24 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                     ))}
                   </select>
                 </div>
+              </div>
+
+              <div>
+                <label className="font-medium text-[var(--text-secondary)] block mb-1">
+                  Task Mentor <span className="text-[var(--text-tertiary)] font-normal">(defaults to project owner)</span>
+                </label>
+                <select
+                  className="w-full bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] rounded-lg px-3 py-1.5 text-[var(--text-pure)] outline-none"
+                  value={taskMentorId}
+                  onChange={(e) => setTaskMentorId(e.target.value)}
+                >
+                  <option value="">Default: {project.owner.name} (Project Owner)</option>
+                  {mentorOptions.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.roleLabel})
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>
