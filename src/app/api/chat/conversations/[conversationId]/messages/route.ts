@@ -98,7 +98,11 @@ export async function POST(
         `conversation:${result.conversationId}`,
         `user:${result.recipientId}`,
         `user:${session.user.id}`,
-      ]).emit("message:received", result.message);
+      ]).emit("message:persisted", {
+        clientMessageId: result.clientMessageId,
+        message: result.message,
+        wasDuplicate: result.wasDuplicate,
+      });
     }
 
     return NextResponse.json(

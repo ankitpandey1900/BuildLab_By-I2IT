@@ -4,6 +4,7 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { canManageProject } from "@/lib/project-access";
+import { invalidateChatAuthCache } from "@/lib/services/chat-message.service";
 
 const updateSchema = z.object({
   name: z.string().trim().min(3).max(120).optional(), summary: z.string().trim().min(20).max(500).optional(),
@@ -82,5 +83,6 @@ export async function DELETE(_: Request, { params }: { params: Promise<{ id: str
       },
     });
   }
+  invalidateChatAuthCache({ projectId: id });
   return NextResponse.json(project);
 }

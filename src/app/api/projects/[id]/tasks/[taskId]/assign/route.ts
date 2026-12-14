@@ -4,6 +4,7 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { canManageProject } from "@/lib/project-access";
+import { invalidateChatAuthCache } from "@/lib/services/chat-message.service";
 import type { Project, ProjectMember } from "@prisma/client";
 
 const assignSchema = z.object({
@@ -149,6 +150,8 @@ export async function PATCH(
 
       return updated;
     });
+
+    invalidateChatAuthCache({ projectId });
 
     // 7. Return Successful Response
     return NextResponse.json(updatedTask);

@@ -12,7 +12,16 @@ import type {
   ChatSidebarProjectDTO,
   ChatUserSummary,
   InitialChatDataDTO,
+  MessagePersistenceFailedEvent,
+  MessagePersistedEvent,
+  OptimisticNewMessageEvent,
 } from "@/lib/services/chat-types";
+import {
+  loadPendingMessages,
+  removePendingMessage,
+  savePendingMessage,
+  type PendingChatMessageRecord,
+} from "@/lib/chat-pending-store";
 
 export type SocketConnectionStatus =
   | "idle"
@@ -163,12 +172,32 @@ interface BucketItemPatch {
   messages?: ChatMessageDTO[];
 }
 
+function generateClientMessageId(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  return `cid-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isSameChatMessage(a: ChatMessageDTO, b: ChatMessageDTO): boolean {
+  if (a.id === b.id) return true;
+  return Boolean(
+    a.clientMessageId &&
+      b.clientMessageId &&
+      a.clientMessageId === b.clientMessageId
+  );
+}
+
 function mergeUniqueMessages(
   existing: ChatMessageDTO[],
   incoming: ChatMessageDTO[],
   position: "prepend" | "append"
 ): ChatMessageDTO[] {
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenClientIds = new Set<string>();
   const combined =
     position === "prepend"
       ? [...incoming, ...existing]
@@ -176,11 +205,59 @@ function mergeUniqueMessages(
 
   const deduped: ChatMessageDTO[] = [];
   for (const msg of combined) {
-    if (seen.has(msg.id)) continue;
-    seen.add(msg.id);
+    if (seenIds.has(msg.id)) continue;
+    if (msg.clientMessageId && seenClientIds.has(msg.clientMessageId)) continue;
+    seenIds.add(msg.id);
+    if (msg.clientMessageId) seenClientIds.add(msg.clientMessageId);
     deduped.push(msg);
   }
   return deduped;
+}
+
+function reconcileIncomingMessage(
+  messages: ChatMessageDTO[],
+  incoming: ChatMessageDTO,
+  options: { preferIncomingIfSent?: boolean } = {}
+): { messages: ChatMessageDTO[]; matched: boolean } {
+  const idx = messages.findIndex((m) => isSameChatMessage(m, incoming));
+  if (idx === -1) {
+    return {
+      messages: mergeUniqueMessages(messages, [incoming], "append"),
+      matched: false,
+    };
+  }
+
+  const current = messages[idx];
+  // Never regress an already-persisted ("sent") message back to "sending"
+  if (
+    !options.preferIncomingIfSent &&
+    current.status === "sent" &&
+    incoming.status === "sending"
+  ) {
+    return { messages, matched: true };
+  }
+
+  const updated = messages
+    .map((m, i) =>
+      i === idx
+        ? {
+            ...current,
+            ...incoming,
+            delivered: Boolean(incoming.delivered || current.delivered),
+          }
+        : m
+    )
+    .filter(
+      (m, i, arr) =>
+        i === idx ||
+        !(
+          m.id === incoming.id ||
+          (incoming.clientMessageId &&
+            m.clientMessageId === incoming.clientMessageId)
+        )
+    );
+
+  return { messages: updated, matched: true };
 }
 
 function makeContactKey(userId: string): string {
@@ -313,6 +390,12 @@ export function useMenteeChat({
   const typingTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>(
     {}
   );
+  const retryTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>(
+    {}
+  );
+  const inFlightClientIdsRef = useRef<Set<string>>(new Set());
+  const autoRetryCountsRef = useRef<Record<string, number>>({});
+  const pendingRecordsRef = useRef<PendingChatMessageRecord[]>([]);
   const activeTabKeyRef = useRef<string | null>(null);
   const allThreadsRef = useRef<ActiveWorkspaceThread[]>([]);
 
@@ -407,11 +490,14 @@ export function useMenteeChat({
       const primary = pickPrimarySource(sources);
 
       const seenMsgIds = new Set<string>();
+      const seenClientIds = new Set<string>();
       const mergedMessages: ChatMessageDTO[] = [];
       for (const src of sources) {
         for (const msg of src.messages) {
           if (seenMsgIds.has(msg.id)) continue;
+          if (msg.clientMessageId && seenClientIds.has(msg.clientMessageId)) continue;
           seenMsgIds.add(msg.id);
+          if (msg.clientMessageId) seenClientIds.add(msg.clientMessageId);
           mergedMessages.push(msg);
         }
       }
@@ -577,12 +663,64 @@ export function useMenteeChat({
     (data: InitialChatDataDTO) => {
       const mergePendingTail = (
         prevMessages: ChatMessageDTO[],
-        serverMessages: ChatMessageDTO[]
+        serverMessages: ChatMessageDTO[],
+        convId?: string | null
       ): ChatMessageDTO[] => {
-        const unsent = prevMessages.filter((m) => m.pending || m.failed);
-        return unsent.length > 0
-          ? [...serverMessages, ...unsent]
-          : serverMessages;
+        const serverIds = new Set(serverMessages.map((m) => m.id));
+        const serverClientIds = new Set(
+          serverMessages
+            .map((m) => m.clientMessageId)
+            .filter((cid): cid is string => Boolean(cid))
+        );
+
+        // Clean up any IndexedDB pending records already persisted on the server
+        for (const cid of serverClientIds) {
+          inFlightClientIdsRef.current.delete(cid);
+          void removePendingMessage(cid);
+        }
+
+        const storedPending: ChatMessageDTO[] = convId
+          ? pendingRecordsRef.current
+              .filter(
+                (r) =>
+                  r.conversationId === convId &&
+                  !serverClientIds.has(r.clientMessageId)
+              )
+              .map((r) => ({
+                id: `pending:${r.clientMessageId}`,
+                clientMessageId: r.clientMessageId,
+                conversationId: r.conversationId,
+                senderId: r.senderId,
+                content: r.content,
+                type: r.type,
+                projectId: r.projectId,
+                taskId: r.taskId,
+                readAt: null,
+                createdAt: r.createdAt,
+                status: r.status,
+                pending: r.status === "sending",
+                failed: r.status === "failed",
+                retryable: r.retryable,
+                errorMessage: r.errorMessage,
+              }))
+          : [];
+
+        const unsentFromState = prevMessages.filter((m) => {
+          if (!m.pending && !m.failed && m.status !== "sending" && m.status !== "failed") {
+            return false;
+          }
+          if (serverIds.has(m.id)) return false;
+          if (m.clientMessageId && serverClientIds.has(m.clientMessageId)) {
+            return false;
+          }
+          return true;
+        });
+
+        return mergeUniqueMessages(
+          serverMessages,
+          mergeUniqueMessages(unsentFromState, storedPending, "append"),
+          "append"
+        );
       };
 
       setCurrentUser(data.currentUser);
@@ -590,7 +728,11 @@ export function useMenteeChat({
         const prevMap = new Map(prev.map((m) => [m.id, m.messages]));
         return (data.mentors ?? []).map((m) => ({
           ...m,
-          messages: mergePendingTail(prevMap.get(m.id) ?? [], m.messages),
+          messages: mergePendingTail(
+            prevMap.get(m.id) ?? [],
+            m.messages,
+            m.conversation?.id
+          ),
         }));
       });
       setProjects(data.projects ?? []);
@@ -606,7 +748,8 @@ export function useMenteeChat({
             ...m,
             messages: mergePendingTail(
               prevMap.get(`${p.id}:${m.id}`) ?? [],
-              m.messages
+              m.messages,
+              m.conversation?.id
             ),
           })),
         }));
@@ -623,7 +766,8 @@ export function useMenteeChat({
             ...a,
             messages: mergePendingTail(
               prevMap.get(`${p.id}:${a.id}`) ?? [],
-              a.messages
+              a.messages,
+              a.conversation?.id
             ),
           })),
         }));
@@ -636,7 +780,8 @@ export function useMenteeChat({
           ...d,
           messages: mergePendingTail(
             prevMap.get(makeDirectKey(d)) ?? [],
-            d.messages
+            d.messages,
+            d.conversation?.id
           ),
         }));
       });
@@ -789,6 +934,71 @@ export function useMenteeChat({
   const fetchInitialChat = useCallback(() => {
     return fetchChatData({ silent: false });
   }, [fetchChatData]);
+
+  useEffect(() => {
+    const uid = currentUserId ?? currentUser?.id;
+    if (!uid) return;
+    let active = true;
+
+    void loadPendingMessages(uid).then((records) => {
+      if (!active || records.length === 0) return;
+      pendingRecordsRef.current = records;
+
+      updateAllBuckets(
+        (item) =>
+          Boolean(
+            item.conversation?.id &&
+              records.some((r) => r.conversationId === item.conversation?.id)
+          ),
+        (item) => {
+          const matching = records.filter(
+            (r) => r.conversationId === item.conversation?.id
+          );
+          if (matching.length === 0) return {};
+
+          const persistedClientIds = new Set(
+            item.messages
+              .filter((m) => m.status === "sent" || (!m.pending && !m.failed))
+              .map((m) => m.clientMessageId)
+              .filter((cid): cid is string => Boolean(cid))
+          );
+
+          const toMerge: ChatMessageDTO[] = [];
+          for (const r of matching) {
+            if (persistedClientIds.has(r.clientMessageId)) {
+              void removePendingMessage(r.clientMessageId);
+              continue;
+            }
+            toMerge.push({
+              id: `pending:${r.clientMessageId}`,
+              clientMessageId: r.clientMessageId,
+              conversationId: r.conversationId,
+              senderId: r.senderId,
+              content: r.content,
+              type: r.type,
+              projectId: r.projectId,
+              taskId: r.taskId,
+              readAt: null,
+              createdAt: r.createdAt,
+              status: r.status,
+              pending: r.status === "sending",
+              failed: r.status === "failed",
+              retryable: r.retryable,
+              errorMessage: r.errorMessage,
+            });
+          }
+
+          return toMerge.length > 0
+            ? { messages: mergeUniqueMessages(item.messages, toMerge, "append") }
+            : {};
+        }
+      );
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [currentUserId, currentUser?.id, updateAllBuckets]);
 
   useEffect(() => {
     let hadCache = false;
@@ -976,6 +1186,32 @@ export function useMenteeChat({
     });
     socketRef.current = socket;
 
+    const submitPendingViaSocket = (record: PendingChatMessageRecord) => {
+      if (inFlightClientIdsRef.current.has(record.clientMessageId)) return;
+      if (!socket.connected) return;
+
+      inFlightClientIdsRef.current.add(record.clientMessageId);
+      socket.emit(
+        "message:send",
+        {
+          clientMessageId: record.clientMessageId,
+          conversationId: record.conversationId,
+          content: record.content,
+          type: record.type,
+          projectId: record.projectId,
+          taskId: record.taskId,
+        },
+        (ack?: {
+          ok: boolean;
+          error?: string;
+        }) => {
+          if (!ack?.ok) {
+            inFlightClientIdsRef.current.delete(record.clientMessageId);
+          }
+        }
+      );
+    };
+
     socket.on("connect", () => {
       setConnectionStatus("connected");
       setChatError(null);
@@ -988,6 +1224,18 @@ export function useMenteeChat({
         for (const src of targets) {
           void openThreadConversation(src);
         }
+      }
+
+      // Reconcile & resubmit any locally pending messages after reconnect
+      if (currentUser?.id) {
+        void loadPendingMessages(currentUser.id).then((records) => {
+          pendingRecordsRef.current = records;
+          for (const record of records) {
+            if (record.status === "sending" && record.retryable) {
+              submitPendingViaSocket(record);
+            }
+          }
+        });
       }
     });
 
@@ -1040,16 +1288,17 @@ export function useMenteeChat({
       }
     );
 
-    socket.on("message:received", (incoming: ChatMessageDTO) => {
-      const convId = incoming.conversationId;
-      if (!convId) return;
+    // 1) Immediate provisional broadcast before DB persistence
+    socket.on("message:new-message", (payload: OptimisticNewMessageEvent) => {
+      const incoming = payload?.message;
+      const convId = incoming?.conversationId;
+      if (!incoming || !convId) return;
 
       const matchedExisting = allThreadsRef.current.some((t) =>
         t.sources.some((s) => s.conversation?.id === convId)
       );
 
       if (!matchedExisting) {
-        // Newly initiated incoming conversation (e.g. Owner/Mentor started thread)
         void fetchChatData({ silent: true });
         return;
       }
@@ -1064,41 +1313,219 @@ export function useMenteeChat({
         ? incoming.senderId !== currentUser.id
         : true;
 
+      const provisional: ChatMessageDTO = {
+        ...incoming,
+        clientMessageId: payload.clientMessageId || incoming.clientMessageId,
+        status: "sending",
+        pending: true,
+        failed: false,
+        delivered: isFromPeer ? true : incoming.delivered,
+      };
+
+      let wasNewMessage = false;
+
       updateAllBuckets(
         (item) => item.conversation?.id === convId,
         (item) => {
-          const alreadyHad = item.messages.some((msg) => msg.id === incoming.id);
-          let nextMessages = item.messages;
-          if (!alreadyHad) {
-            if (!isFromPeer) {
-              const incomingWithDelivery: ChatMessageDTO = {
-                ...incoming,
-                delivered: incoming.delivered || item.isOnline,
-              };
-              const pendingIdx = item.messages.findIndex(
-                (msg) =>
-                  msg.pending &&
-                  msg.senderId === incoming.senderId &&
-                  msg.content === incoming.content
-              );
-              if (pendingIdx !== -1) {
-                nextMessages = item.messages.map((msg, idx) =>
-                  idx === pendingIdx ? incomingWithDelivery : msg
-                );
-              } else {
-                nextMessages = mergeUniqueMessages(
-                  item.messages,
-                  [incomingWithDelivery],
-                  "append"
-                );
-              }
-            } else {
-              nextMessages = mergeUniqueMessages(item.messages, [incoming], "append");
-            }
+          const result = reconcileIncomingMessage(item.messages, provisional);
+          if (!result.matched) {
+            wasNewMessage = true;
           }
           return {
             unreadCount:
-              !isViewingConv && isFromPeer && !alreadyHad
+              !isViewingConv && isFromPeer && !result.matched
+                ? item.unreadCount + 1
+                : isViewingConv
+                ? 0
+                : item.unreadCount,
+            conversation: item.conversation
+              ? { ...item.conversation, lastMessageAt: provisional.createdAt }
+              : null,
+            messages: result.messages,
+          };
+        }
+      );
+
+      setTypingByConv((prev) =>
+        prev[convId] ? { ...prev, [convId]: false } : prev
+      );
+
+      if (isViewingConv && isFromPeer && wasNewMessage) {
+        emitReadReceipt(convId);
+      }
+    });
+
+    // 2) Asynchronous persistence confirmation: replace provisional message cleanly
+    socket.on("message:persisted", (payload: MessagePersistedEvent) => {
+      const canonical = payload?.message;
+      const convId = canonical?.conversationId;
+      if (!canonical || !convId) return;
+
+      const clientMessageId =
+        payload.clientMessageId || canonical.clientMessageId || undefined;
+
+      if (clientMessageId) {
+        inFlightClientIdsRef.current.delete(clientMessageId);
+        delete autoRetryCountsRef.current[clientMessageId];
+        if (retryTimersRef.current[clientMessageId]) {
+          clearTimeout(retryTimersRef.current[clientMessageId]);
+          delete retryTimersRef.current[clientMessageId];
+        }
+        pendingRecordsRef.current = pendingRecordsRef.current.filter(
+          (r) => r.clientMessageId !== clientMessageId
+        );
+        void removePendingMessage(clientMessageId);
+      }
+
+      const persistedMsg: ChatMessageDTO = {
+        ...canonical,
+        clientMessageId: clientMessageId ?? canonical.clientMessageId ?? null,
+        status: "sent",
+        pending: false,
+        failed: false,
+      };
+
+      const matchedExisting = allThreadsRef.current.some((t) =>
+        t.sources.some((s) => s.conversation?.id === convId)
+      );
+      if (!matchedExisting) {
+        void fetchChatData({ silent: true });
+        return;
+      }
+
+      updateAllBuckets(
+        (item) => item.conversation?.id === convId,
+        (item) => {
+          const result = reconcileIncomingMessage(
+            item.messages,
+            {
+              ...persistedMsg,
+              delivered: item.isOnline || persistedMsg.delivered,
+            },
+            { preferIncomingIfSent: true }
+          );
+
+          return {
+            conversation: item.conversation
+              ? { ...item.conversation, lastMessageAt: persistedMsg.createdAt }
+              : null,
+            messages: result.messages,
+          };
+        }
+      );
+    });
+
+    // 3) Asynchronous persistence failure (sender-only): retain message & retry
+    socket.on(
+      "message:persistence-failed",
+      (payload: MessagePersistenceFailedEvent) => {
+        const { clientMessageId, conversationId, retryable, message } = payload;
+        if (!clientMessageId) return;
+
+        inFlightClientIdsRef.current.delete(clientMessageId);
+        const attempts = autoRetryCountsRef.current[clientMessageId] ?? 0;
+
+        const existingRecord = pendingRecordsRef.current.find(
+          (r) => r.clientMessageId === clientMessageId
+        );
+
+        // Exponential backoff automatic retry for transient DB failures (up to 2 attempts)
+        if (retryable && attempts < 2 && existingRecord && socket.connected) {
+          const nextAttempt = attempts + 1;
+          autoRetryCountsRef.current[clientMessageId] = nextAttempt;
+          const backoffMs = 1500 * Math.pow(2, attempts);
+
+          retryTimersRef.current[clientMessageId] = setTimeout(() => {
+            delete retryTimersRef.current[clientMessageId];
+            if (socketRef.current?.connected) {
+              submitPendingViaSocket(existingRecord);
+            }
+          }, backoffMs);
+          return;
+        }
+
+        setChatError(message || "Message could not be saved.");
+
+        if (existingRecord) {
+          const updatedRecord: PendingChatMessageRecord = {
+            ...existingRecord,
+            status: "failed",
+            retryable,
+            errorMessage: message,
+          };
+          pendingRecordsRef.current = pendingRecordsRef.current.map((r) =>
+            r.clientMessageId === clientMessageId ? updatedRecord : r
+          );
+          void savePendingMessage(updatedRecord);
+        }
+
+        updateAllBuckets(
+          (item) => item.conversation?.id === conversationId,
+          (item) => ({
+            messages: item.messages.map((m) =>
+              m.clientMessageId === clientMessageId ||
+              m.id === `pending:${clientMessageId}`
+                ? {
+                    ...m,
+                    status: "failed",
+                    pending: false,
+                    failed: true,
+                    retryable,
+                    errorMessage: message,
+                  }
+                : m
+            ),
+          })
+        );
+      }
+    );
+
+    // Legacy / fallback compatibility listener
+    socket.on("message:received", (incoming: ChatMessageDTO) => {
+      const convId = incoming.conversationId;
+      if (!convId) return;
+
+      const matchedExisting = allThreadsRef.current.some((t) =>
+        t.sources.some((s) => s.conversation?.id === convId)
+      );
+
+      if (!matchedExisting) {
+        void fetchChatData({ silent: true });
+        return;
+      }
+
+      const activeThreadNow = allThreadsRef.current.find(
+        (t) => t.tabKey === activeTabKeyRef.current
+      );
+      const isViewingConv =
+        activeThreadNow?.sources.some((s) => s.conversation?.id === convId) ??
+        false;
+      const isFromPeer = currentUser?.id
+        ? incoming.senderId !== currentUser.id
+        : true;
+
+      if (incoming.clientMessageId) {
+        inFlightClientIdsRef.current.delete(incoming.clientMessageId);
+        void removePendingMessage(incoming.clientMessageId);
+      }
+
+      updateAllBuckets(
+        (item) => item.conversation?.id === convId,
+        (item) => {
+          const result = reconcileIncomingMessage(
+            item.messages,
+            {
+              ...incoming,
+              status: "sent",
+              pending: false,
+              failed: false,
+              delivered: incoming.delivered || (!isFromPeer && item.isOnline),
+            },
+            { preferIncomingIfSent: true }
+          );
+          return {
+            unreadCount:
+              !isViewingConv && isFromPeer && !result.matched
                 ? item.unreadCount + 1
                 : isViewingConv
                 ? 0
@@ -1106,7 +1533,7 @@ export function useMenteeChat({
             conversation: item.conversation
               ? { ...item.conversation, lastMessageAt: incoming.createdAt }
               : null,
-            messages: nextMessages,
+            messages: result.messages,
           };
         }
       );
@@ -1173,14 +1600,21 @@ export function useMenteeChat({
       }
     );
 
-    socket.on("message:error", (payload: { message?: string }) => {
-      if (payload?.message) {
-        setChatError(payload.message);
+    socket.on(
+      "message:error",
+      (payload: { message?: string; clientMessageId?: string }) => {
+        if (payload?.message) {
+          setChatError(payload.message);
+        }
+        if (payload?.clientMessageId) {
+          inFlightClientIdsRef.current.delete(payload.clientMessageId);
+        }
       }
-    });
+    );
 
     return () => {
       Object.values(typingTimersRef.current).forEach(clearTimeout);
+      Object.values(retryTimersRef.current).forEach(clearTimeout);
       socket.disconnect();
       socketRef.current = null;
     };
@@ -1421,15 +1855,23 @@ export function useMenteeChat({
       source,
       content,
       contextPayload,
-      tempId,
+      clientMessageId,
+      createdAt,
     }: {
       source: ThreadSource;
       content: string;
       contextPayload: { projectId: string | null; taskId: string | null };
-      tempId: string;
+      clientMessageId: string;
+      createdAt: string;
     }): Promise<boolean> => {
+      if (inFlightClientIdsRef.current.has(clientMessageId)) {
+        return false;
+      }
+      inFlightClientIdsRef.current.add(clientMessageId);
+
       const targetTabKey = source.sourceKey;
       const existingConvId = source.conversation?.id ?? null;
+      const tempId = `pending:${clientMessageId}`;
 
       const matchTargetBucket = (item: {
         tabKey: string;
@@ -1443,41 +1885,75 @@ export function useMenteeChat({
         rawMsg: ChatMessageDTO,
         delivered: boolean
       ) => {
-        const msg: ChatMessageDTO = {
+        inFlightClientIdsRef.current.delete(clientMessageId);
+        pendingRecordsRef.current = pendingRecordsRef.current.filter(
+          (r) => r.clientMessageId !== clientMessageId
+        );
+        void removePendingMessage(clientMessageId);
+
+        const canonical: ChatMessageDTO = {
           ...rawMsg,
+          clientMessageId: rawMsg.clientMessageId ?? clientMessageId,
+          status: "sent",
+          pending: false,
+          failed: false,
           delivered: rawMsg.delivered || delivered,
         };
         updateAllBuckets(
           (item) => item.tabKey === targetTabKey || item.conversation?.id === convId,
           (item) => {
-            const alreadyExists = item.messages.some((m) => m.id === msg.id);
-            const hasTemp = item.messages.some((m) => m.id === tempId);
-            const nextMessages = alreadyExists
-              ? item.messages.filter((m) => m.id !== tempId)
-              : hasTemp
-              ? item.messages.map((m) => (m.id === tempId ? msg : m))
-              : mergeUniqueMessages(item.messages, [msg], "append");
-
+            const result = reconcileIncomingMessage(item.messages, canonical, {
+              preferIncomingIfSent: true,
+            });
             return {
               conversation: item.conversation
-                ? { ...item.conversation, lastMessageAt: msg.createdAt }
+                ? { ...item.conversation, lastMessageAt: canonical.createdAt }
                 : null,
-              messages: nextMessages,
+              messages: result.messages,
             };
           }
         );
       };
 
-      const markTempFailed = (convId: string | null, errorMessage: string) => {
+      const markTempFailed = (
+        convId: string | null,
+        errorMessage: string,
+        retryable: boolean
+      ) => {
+        inFlightClientIdsRef.current.delete(clientMessageId);
         setChatError(errorMessage);
+
+        const existingRecord = pendingRecordsRef.current.find(
+          (r) => r.clientMessageId === clientMessageId
+        );
+        if (existingRecord) {
+          const updatedRecord: PendingChatMessageRecord = {
+            ...existingRecord,
+            status: "failed",
+            retryable,
+            errorMessage,
+          };
+          pendingRecordsRef.current = pendingRecordsRef.current.map((r) =>
+            r.clientMessageId === clientMessageId ? updatedRecord : r
+          );
+          void savePendingMessage(updatedRecord);
+        }
+
         updateAllBuckets(
           (item) =>
             matchTargetBucket(item) ||
             Boolean(convId && item.conversation?.id === convId),
           (item) => ({
             messages: item.messages.map((m) =>
-              m.id === tempId
-                ? { ...m, pending: false, failed: true, errorMessage }
+              m.clientMessageId === clientMessageId || m.id === tempId
+                ? {
+                    ...m,
+                    status: "failed",
+                    pending: false,
+                    failed: true,
+                    retryable,
+                    errorMessage,
+                  }
                 : m
             ),
           })
@@ -1490,8 +1966,33 @@ export function useMenteeChat({
           convId = await openThreadConversation(source);
         }
         if (!convId) {
-          markTempFailed(null, "Unable to open conversation.");
+          markTempFailed(null, "Unable to open conversation.", true);
           return false;
+        }
+
+        if (currentUser?.id) {
+          const pendingRecord: PendingChatMessageRecord = {
+            clientMessageId,
+            userId: currentUser.id,
+            conversationId: convId,
+            targetSourceKey: targetTabKey,
+            senderId: currentUser.id,
+            content,
+            type: "TEXT",
+            projectId: contextPayload.projectId,
+            taskId: contextPayload.taskId,
+            status: "sending",
+            retryable: true,
+            retryCount: autoRetryCountsRef.current[clientMessageId] ?? 0,
+            createdAt,
+          };
+          pendingRecordsRef.current = [
+            ...pendingRecordsRef.current.filter(
+              (r) => r.clientMessageId !== clientMessageId
+            ),
+            pendingRecord,
+          ];
+          void savePendingMessage(pendingRecord);
         }
 
         const activeSocket = socketRef.current;
@@ -1501,6 +2002,7 @@ export function useMenteeChat({
             activeSocket.emit(
               "message:send",
               {
+                clientMessageId,
                 conversationId: convId,
                 content,
                 type: "TEXT",
@@ -1508,23 +2010,38 @@ export function useMenteeChat({
               },
               (ack?: {
                 ok: boolean;
-                data?: { message: ChatMessageDTO };
+                data?: {
+                  accepted?: boolean;
+                  persisted?: boolean;
+                  message?: ChatMessageDTO;
+                };
                 error?: string;
+                statusCode?: number;
               }) => {
                 if (!ack?.ok) {
+                  const isPermanent =
+                    typeof ack?.statusCode === "number" &&
+                    ack.statusCode >= 400 &&
+                    ack.statusCode < 500;
                   markTempFailed(
                     convId,
-                    ack?.error || "Unable to send message."
+                    ack?.error || "Unable to send message.",
+                    !isPermanent
                   );
                   resolve(false);
                   return;
                 }
-                if (ack.data?.message) {
+
+                // Initial ACK means server accepted & broadcast; async persistence
+                // will emit message:persisted (or message:persistence-failed).
+                if (ack.data?.persisted && ack.data.message) {
                   confirmSavedMessage(
                     convId,
                     ack.data.message,
                     source.isOnline
                   );
+                } else {
+                  inFlightClientIdsRef.current.delete(clientMessageId);
                 }
                 resolve(true);
               }
@@ -1538,6 +2055,7 @@ export function useMenteeChat({
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              clientMessageId,
               content,
               type: "TEXT",
               ...contextPayload,
@@ -1546,20 +2064,26 @@ export function useMenteeChat({
         );
         const body = await res.json().catch(() => null);
         if (!res.ok || !body?.success || !body?.data) {
+          const isPermanent = res.status >= 400 && res.status < 500;
           markTempFailed(
             convId,
-            body?.message || body?.error || "Unable to send message."
+            body?.message || body?.error || "Unable to send message.",
+            !isPermanent
           );
           return false;
         }
         confirmSavedMessage(convId, body.data as ChatMessageDTO, source.isOnline);
         return true;
       } catch {
-        markTempFailed(existingConvId, "Network error while sending message.");
+        markTempFailed(
+          existingConvId,
+          "Network error while sending message.",
+          true
+        );
         return false;
       }
     },
-    [openThreadConversation, updateAllBuckets]
+    [currentUser?.id, openThreadConversation, updateAllBuckets]
   );
 
   const sendMessage = useCallback(
@@ -1598,9 +2122,11 @@ export function useMenteeChat({
 
       const targetTabKey = targetSource.sourceKey;
       const existingConvId = targetSource.conversation?.id ?? null;
-      const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const clientMessageId = generateClientMessageId();
+      const createdAt = new Date().toISOString();
       const tempMsg: ChatMessageDTO = {
-        id: tempId,
+        id: `pending:${clientMessageId}`,
+        clientMessageId,
         conversationId: existingConvId ?? undefined,
         senderId: currentUser?.id ?? "",
         content,
@@ -1608,7 +2134,8 @@ export function useMenteeChat({
         projectId: contextPayload.projectId,
         taskId: contextPayload.taskId,
         readAt: null,
-        createdAt: new Date().toISOString(),
+        createdAt,
+        status: "sending",
         pending: true,
       };
 
@@ -1625,7 +2152,8 @@ export function useMenteeChat({
         source: targetSource,
         content,
         contextPayload,
-        tempId,
+        clientMessageId,
+        createdAt,
       });
     },
     [
@@ -1641,11 +2169,33 @@ export function useMenteeChat({
   const retryMessage = useCallback(
     async (failedMsg: ChatMessageDTO): Promise<boolean> => {
       if (!activeThread) return false;
+      if (failedMsg.retryable === false) {
+        setChatError(
+          failedMsg.errorMessage || "This message cannot be retried."
+        );
+        return false;
+      }
+
       const socket = socketRef.current;
       const canUseSocket = Boolean(socket && socket.connected);
       if (!canUseSocket && connectionStatus !== "http") {
         setChatError("You are offline. Reconnect before retrying.");
         return false;
+      }
+
+      const clientMessageId =
+        failedMsg.clientMessageId ||
+        (failedMsg.id.startsWith("pending:")
+          ? failedMsg.id.slice("pending:".length)
+          : generateClientMessageId());
+
+      if (inFlightClientIdsRef.current.has(clientMessageId)) {
+        return false;
+      }
+
+      if (retryTimersRef.current[clientMessageId]) {
+        clearTimeout(retryTimersRef.current[clientMessageId]);
+        delete retryTimersRef.current[clientMessageId];
       }
 
       setChatError(null);
@@ -1666,8 +2216,15 @@ export function useMenteeChat({
           Boolean(existingConvId && item.conversation?.id === existingConvId),
         (item) => ({
           messages: item.messages.map((m) =>
-            m.id === failedMsg.id
-              ? { ...m, pending: true, failed: false, errorMessage: undefined }
+            isSameChatMessage(m, failedMsg)
+              ? {
+                  ...m,
+                  clientMessageId,
+                  status: "sending",
+                  pending: true,
+                  failed: false,
+                  errorMessage: undefined,
+                }
               : m
           ),
         })
@@ -1680,7 +2237,8 @@ export function useMenteeChat({
           projectId: failedMsg.projectId ?? null,
           taskId: failedMsg.taskId ?? null,
         },
-        tempId: failedMsg.id,
+        clientMessageId,
+        createdAt: failedMsg.createdAt,
       });
     },
     [

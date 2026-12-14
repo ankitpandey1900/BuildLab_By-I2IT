@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { invalidateChatAuthCache } from "@/lib/services/chat-message.service";
 import type { ProjectMember } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
@@ -225,6 +226,8 @@ export async function POST(
         },
       });
     });
+
+    invalidateChatAuthCache({ projectId });
 
     // 6. Return Successful Response
     return NextResponse.json({
