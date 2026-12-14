@@ -3,6 +3,10 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import {
+  DASHBOARD_PROJECT_BATCH_SIZE,
+  fetchDashboardProjectsBatch,
+} from "@/lib/dashboard-projects";
 
 const projectSchema = z.object({
   name: z.string().trim().min(3).max(120),
@@ -24,8 +28,22 @@ export async function GET(request: Request) {
   if (!session) return NextResponse.json({ message: "Sign in required." }, { status: 401 });
   const { searchParams } = new URL(request.url);
   const query = searchParams.get("q")?.trim();
-  const maturity = searchParams.get("maturity");
-  const take = Math.min(Number(searchParams.get("take") ?? 24) || 24, 50);
+  const maturity = searchParams.get("maturity") ?? undefined;
+  const format = searchParams.get("format");
+  const skip = Math.max(0, Number(searchParams.get("skip") ?? 0) || 0);
+  const defaultTake = format === "dashboard" ? DASHBOARD_PROJECT_BATCH_SIZE : 24;
+  const take = Math.min(Math.max(1, Number(searchParams.get("take") ?? defaultTake) || defaultTake), 50);
+
+  if (format === "dashboard") {
+    const batch = await fetchDashboardProjectsBatch({
+      take,
+      skip,
+      query,
+      maturity,
+    });
+    return NextResponse.json(batch);
+  }
+
   const projects = await prisma.project.findMany({
     where: {
       archivedAt: null,
@@ -34,7 +52,9 @@ export async function GET(request: Request) {
       ...(query ? { OR: [{ name: { contains: query, mode: "insensitive" } }, { summary: { contains: query, mode: "insensitive" } }] } : {}),
     },
     include: { owner: { select: { id: true, name: true, image: true, branchYear: true, emailVerified: true } }, _count: { select: { members: true } } },
-    orderBy: { updatedAt: "desc" }, take,
+    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+    skip,
+    take,
   });
   return NextResponse.json(projects);
 }

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import { Project, ProjectTrack, ProjectMaturity } from '../types';
 import {
   FolderGit2,
@@ -6,18 +6,24 @@ import {
   Sparkles,
   ArrowUpRight,
   RefreshCw,
-  Check
+  Check,
+  ChevronDown
 } from 'lucide-react';
 import { BentoGrid, BentoGridItem } from './ui/bento-grid';
 import { TechBadge } from './ui/TechBadge';
 import { TechIcon } from './ui/TechIcon';
 import { getMaturityColor } from '../lib/utils';
 
+const PROJECTS_PER_PAGE = 9;
+
 interface ProjectListProps {
   projects: Project[];
   searchQuery: string;
   onSelectProject: (project: Project) => void;
   onClearSearch?: () => void;
+  hasMoreOnServer?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMoreFromServer?: () => Promise<boolean> | Promise<void>;
 }
 
 const hasBeginnerTask = (project: Project): boolean => {
@@ -42,12 +48,20 @@ export const ProjectList: React.FC<ProjectListProps> = ({
   projects,
   searchQuery,
   onSelectProject,
-  onClearSearch
+  onClearSearch,
+  hasMoreOnServer = false,
+  isLoadingMore = false,
+  onLoadMoreFromServer,
 }) => {
   const [selectedTrack, setSelectedTrack] = useState<ProjectTrack | 'all'>('all');
   const [selectedMaturity, setSelectedMaturity] = useState<ProjectMaturity | 'all'>('all');
   const [hasBeginnerTasks, setHasBeginnerTasks] = useState(false);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(PROJECTS_PER_PAGE);
+
+  useEffect(() => {
+    setVisibleCount(PROJECTS_PER_PAGE);
+  }, [searchQuery, selectedTrack, selectedMaturity, hasBeginnerTasks, selectedSkill]);
 
   // Extract top skills
   const allSkills = useMemo(() => {
@@ -252,7 +266,7 @@ export const ProjectList: React.FC<ProjectListProps> = ({
           </div>
         ) : (
           <BentoGrid>
-            {filtered.map((project) => {
+            {filtered.slice(0, visibleCount).map((project) => {
               const maturity = getMaturityColor(project.maturity);
               return (
                 <BentoGridItem
@@ -325,6 +339,55 @@ export const ProjectList: React.FC<ProjectListProps> = ({
             })}
           </BentoGrid>
         )}
+
+        {(() => {
+          const shownCount = Math.min(visibleCount, filtered.length);
+          const remainingLocal = Math.max(0, filtered.length - shownCount);
+          const canShowMore = remainingLocal > 0 || hasMoreOnServer;
+          if (!canShowMore) return null;
+
+          const handleShowMore = async () => {
+            if (remainingLocal > 0) {
+              setVisibleCount((prev) => prev + PROJECTS_PER_PAGE);
+              return;
+            }
+            if (hasMoreOnServer && onLoadMoreFromServer) {
+              await onLoadMoreFromServer();
+              setVisibleCount((prev) => prev + PROJECTS_PER_PAGE);
+            }
+          };
+
+          return (
+            <div className="mt-6 flex flex-col items-center gap-2.5">
+              <p className="text-[11.5px] font-mono text-[var(--text-tertiary)]">
+                Showing {shownCount} of {filtered.length}{hasMoreOnServer ? '+' : ''} projects
+              </p>
+              <button
+                type="button"
+                disabled={isLoadingMore}
+                onClick={() => void handleShowMore()}
+                className="btn btn-secondary text-xs px-5 py-2 rounded-lg inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {isLoadingMore ? (
+                  <>
+                    <RefreshCw size={13} className="animate-spin" />
+                    <span>Loading projects...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      Show more
+                      {remainingLocal > 0
+                        ? ` (${Math.min(PROJECTS_PER_PAGE, remainingLocal)} more)`
+                        : ''}
+                    </span>
+                    <ChevronDown size={14} />
+                  </>
+                )}
+              </button>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

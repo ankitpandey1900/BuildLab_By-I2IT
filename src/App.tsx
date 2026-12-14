@@ -46,6 +46,7 @@ const fallbackUser: StudentProfile = {
 interface AppProps { 
   initialUser?: StudentProfile; 
   initialProjects?: Project[]; 
+  initialHasMoreProjects?: boolean;
   initialRequests?: CollaborationRequest[];
   initialNotifications?: NotificationItem[];
 }
@@ -53,10 +54,13 @@ interface AppProps {
 export const App: React.FC<AppProps> = ({ 
   initialUser, 
   initialProjects: persistedProjects, 
+  initialHasMoreProjects = false,
   initialRequests: persistedRequests,
   initialNotifications: persistedNotifications
 }) => {
   const [projects, setProjects] = useState<Project[]>(persistedProjects ?? []);
+  const [hasMoreProjects, setHasMoreProjects] = useState<boolean>(initialHasMoreProjects);
+  const [isLoadingMoreProjects, setIsLoadingMoreProjects] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<StudentProfile>(initialUser ?? fallbackUser);
   const [collabRequests, setCollabRequests] = useState<CollaborationRequest[]>(persistedRequests ?? []);
   const [notifications, setNotifications] = useState<NotificationItem[]>(persistedNotifications ?? []);
@@ -599,6 +603,35 @@ export const App: React.FC<AppProps> = ({
     }
   };
 
+  const handleLoadMoreProjects = async (): Promise<boolean> => {
+    if (isLoadingMoreProjects || !hasMoreProjects) return false;
+    setIsLoadingMoreProjects(true);
+    try {
+      const response = await fetch(
+        `/api/projects?format=dashboard&take=18&skip=${projects.length}`,
+        { cache: 'no-store' }
+      );
+      if (!response.ok) {
+        showToast('Unable to load more projects.');
+        return false;
+      }
+      const data = await response.json();
+      const incoming = Array.isArray(data?.projects) ? (data.projects as Project[]) : [];
+      setProjects((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const next = incoming.filter((p) => !seen.has(p.id));
+        return [...prev, ...next];
+      });
+      setHasMoreProjects(Boolean(data?.hasMore));
+      return incoming.length > 0;
+    } catch {
+      showToast('Network error loading more projects.');
+      return false;
+    } finally {
+      setIsLoadingMoreProjects(false);
+    }
+  };
+
   const handleSignOut = async () => {
     await authClient.signOut();
     window.location.assign('/sign-in');
@@ -678,6 +711,9 @@ export const App: React.FC<AppProps> = ({
                 projects={projects}
                 searchQuery={searchQuery}
                 onSelectProject={(p) => setSelectedProject(p)}
+                hasMoreOnServer={hasMoreProjects}
+                isLoadingMore={isLoadingMoreProjects}
+                onLoadMoreFromServer={handleLoadMoreProjects}
               />
             </>
           )

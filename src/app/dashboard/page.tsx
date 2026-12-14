@@ -2,9 +2,13 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 import { App } from "@/App";
-import { CollaborationRequest, Project, StudentProfile } from "@/types";
+import { CollaborationRequest, StudentProfile } from "@/types";
 import { prisma } from "@/lib/prisma";
 import { parseList } from "@/lib/project-access";
+import {
+  DASHBOARD_PROJECT_BATCH_SIZE,
+  fetchDashboardProjectsBatch,
+} from "@/lib/dashboard-projects";
 
 export const dynamic = "force-dynamic";
 
@@ -21,7 +25,7 @@ export default async function DashboardPage() {
     githubAccount,
     requests,
     rawNotifications,
-    rawProjects,
+    projectBatch,
   ] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId } }),
     db.verifiedContribution.findMany({
@@ -60,34 +64,9 @@ export default async function DashboardPage() {
       orderBy: { createdAt: "desc" },
       take: 20,
     }),
-    db.project.findMany({
-      where: {
-        archivedAt: null,
-      },
-      include: {
-        owner: { select: { id: true, name: true, image: true, branchYear: true, emailVerified: true } },
-        members: { include: { user: { select: { id: true, name: true, image: true } } } },
-        tasks: {
-          orderBy: { createdAt: "desc" },
-          select: {
-            id: true,
-            title: true,
-            description: true,
-            difficulty: true,
-            status: true,
-            role: true,
-            suggestedFiles: true,
-            assigneeId: true,
-            assignee: { select: { id: true, name: true, image: true } },
-            mentorId: true,
-            mentor: { select: { id: true, name: true, image: true } },
-          },
-        },
-        supportApplication: true,
-        _count: { select: { members: true, verifiedContributions: true } },
-      },
-      orderBy: { updatedAt: "desc" },
-      take: 50,
+    fetchDashboardProjectsBatch({
+      take: DASHBOARD_PROJECT_BATCH_SIZE,
+      skip: 0,
     }),
   ]);
 
@@ -176,114 +155,11 @@ export default async function DashboardPage() {
     createdAt: n.createdAt instanceof Date ? n.createdAt.toISOString() : n.createdAt,
   }));
 
-  const directory: Project[] = (rawProjects as any[]).map((project) => {
-    const projectTasks = Array.isArray(project.tasks) ? project.tasks : [];
-    const mappedTasks = projectTasks.map((t: any) => ({
-      id: t.id,
-      title: t.title,
-      description: t.description,
-      difficulty: t.difficulty as "beginner" | "intermediate" | "advanced",
-      status: t.status as "open" | "claimed" | "in_progress" | "resolved",
-      linkedRole: t.role ?? undefined,
-      tags: [],
-      suggestedFiles: parseList(t.suggestedFiles),
-      assigneeId: t.assigneeId ?? undefined,
-      assignee: t.assignee
-        ? {
-            id: t.assignee.id,
-            name: t.assignee.name,
-            avatarUrl: t.assignee.image ?? undefined,
-          }
-        : undefined,
-      mentorId: t.mentorId ?? undefined,
-      mentor: t.mentor
-        ? {
-            id: t.mentor.id,
-            name: t.mentor.name,
-            avatarUrl: t.mentor.image ?? undefined,
-          }
-        : undefined,
-    }));
-
-    const roleNames = parseList(project.teamNeeds);
-    const openRoles = roleNames.map((role: string) => ({
-      role,
-      count: 1,
-      description: `Looking for a ${role}.`,
-      problems: mappedTasks.filter((t: any) => !t.linkedRole || t.linkedRole.toLowerCase() === role.toLowerCase()),
-    }));
-
-    return {
-      id: project.id,
-      name: project.name,
-      slug: project.slug,
-      summary: project.summary,
-      problemStatement: project.problemStatement,
-      track: (project.supportApplication?.status === "approved" ? "community_supported" : "independent") as Project["track"],
-      maturity: project.maturity as Project["maturity"],
-      visibility: project.visibility as Project["visibility"],
-      repoUrl: project.repositoryUrl ?? undefined,
-      license: project.license ?? undefined,
-      contributionGuide: project.contributionGuide ?? undefined,
-      skills: parseList(project.skills),
-      currentStack: parseList(project.skills),
-      openRoles,
-      tasks: mappedTasks,
-      firstIssues: [],
-      handoverFlagged: Boolean(project.handoverFlagged),
-      readme: project.readme
-        ? typeof project.readme === "string" && project.readme.startsWith("{")
-          ? JSON.parse(project.readme)
-          : { rawMarkdown: project.readme }
-        : undefined,
-      supportApplication: project.supportApplication
-        ? {
-            id: project.supportApplication.id,
-            status: project.supportApplication.status as any,
-            problem: project.supportApplication.problem,
-            targetAudience: project.supportApplication.targetAudience,
-            requestedSupport: decodeList(project.supportApplication.requestedSupport),
-            risksAndMitigations: project.supportApplication.risksAndMitigations,
-            nextMilestone: project.supportApplication.nextMilestone,
-            submittedAt: new Intl.DateTimeFormat("en", { month: "short", day: "numeric" }).format(
-              new Date(project.supportApplication.createdAt)
-            ),
-            reviewerNotes: project.supportApplication.reviewerNotes ?? undefined,
-            reviewedBy: project.supportApplication.reviewedBy ?? undefined,
-            decisionDate: project.supportApplication.decisionDate
-              ? new Intl.DateTimeFormat("en", { month: "short", day: "numeric" }).format(
-                  new Date(project.supportApplication.decisionDate)
-                )
-              : undefined,
-          }
-        : undefined,
-      owner: {
-        id: project.owner.id,
-        name: project.owner.name,
-        username: project.owner.emailVerified ? project.owner.name.toLowerCase().replace(/\s+/g, "-") : "member",
-        collegeVerified: project.owner.emailVerified,
-        avatarUrl:
-          project.owner.image ??
-          `https://ui-avatars.com/api/?name=${encodeURIComponent(project.owner.name)}&background=222&color=fff`,
-        branchOrMajor: project.owner.branchYear || "I2IT student",
-      },
-      collaboratorsCount: (project._count?.members ?? 0) + 1,
-      verifiedCommitsCount: project._count?.verifiedContributions ?? 0,
-      lastActivity: project.updatedAt.toLocaleDateString(),
-      createdAt: project.createdAt.toISOString().slice(0, 10),
-      members: (project.members || []).map((m: any) => ({
-        id: m.id,
-        userId: m.userId,
-        role: m.role,
-        user: { id: m.user?.id, name: m.user?.name, avatarUrl: m.user?.image ?? undefined },
-      })),
-    };
-  });
-
   return (
     <App
       initialUser={profile}
-      initialProjects={directory}
+      initialProjects={projectBatch.projects}
+      initialHasMoreProjects={projectBatch.hasMore}
       initialRequests={collaborationRequests}
       initialNotifications={notifications}
     />

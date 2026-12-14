@@ -49,8 +49,10 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [showNotifications, setShowNotifications] = useState(false);
   const [showMobileMenu, setShowMobileMenu] = useState(false);
+  const [headerVisible, setHeaderVisible] = useState(true);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const lastScrollYRef = useRef(0);
 
   const unreadCount = notifications.filter((n) => !n.readAt).length;
   const isGuest = currentUser.isGuest || !currentUser.id;
@@ -84,6 +86,38 @@ export const Header: React.FC<HeaderProps> = ({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [showMobileMenu]);
 
+  const isProjectsSection = currentTab === 'catalog' || currentTab === 'home';
+
+  useEffect(() => {
+    setHeaderVisible(true);
+  }, [currentTab]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    lastScrollYRef.current = window.scrollY;
+
+    const handleScroll = () => {
+      const currentY = window.scrollY;
+      if (!isProjectsSection || showNotifications || showMobileMenu || currentY <= 72) {
+        setHeaderVisible(true);
+        lastScrollYRef.current = currentY;
+        return;
+      }
+
+      const delta = currentY - lastScrollYRef.current;
+      if (delta > 6) {
+        setHeaderVisible(false);
+        lastScrollYRef.current = currentY;
+      } else if (delta < -4) {
+        setHeaderVisible(true);
+        lastScrollYRef.current = currentY;
+      }
+    };
+
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, [isProjectsSection, showNotifications, showMobileMenu]);
+
   const handleToggleNotifications = () => {
     setShowNotifications((prev) => !prev);
   };
@@ -102,7 +136,7 @@ export const Header: React.FC<HeaderProps> = ({
     'flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400';
 
   return (
-    <header className="site-header">
+    <header className={`site-header ${headerVisible ? '' : 'site-header--hidden'}`}>
       <div className="header-inner">
         <button className="brand-section cursor-pointer flex items-center gap-2.5" onClick={() => setCurrentTab('catalog')}>
           <img 

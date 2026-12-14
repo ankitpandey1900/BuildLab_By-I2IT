@@ -23,7 +23,7 @@ export const LandingHeader: React.FC<LandingHeaderProps> = ({
   const sectionHref = (hash: string) => (onHome ? hash : `/${hash}`);
 
   return (
-    <header className="sticky top-0 z-50 bg-[var(--header-bg)] backdrop-blur-md border-b border-[var(--border-subtle)] transition-colors">
+    <header className="sticky top-0 z-50 bg-[var(--header-bg)] backdrop-blur-2xl backdrop-saturate-150 border-b border-[var(--border-subtle)] transition-colors">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
         <Link href="/" className="flex items-center gap-3 cursor-pointer group min-w-0">
           <img
