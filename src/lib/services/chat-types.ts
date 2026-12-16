@@ -38,6 +38,7 @@ export const conversationOpenSchema = z
 
 export const sendMessageSchema = z.object({
   conversationId: z.string().trim().min(1, "conversationId is required."),
+  clientMessageId: z.string().trim().min(1).max(128).optional(),
   content: z
     .string()
     .trim()
@@ -68,8 +69,11 @@ export interface ChatUserSummary {
   image: string | null;
 }
 
+export type ChatMessageStatus = "sending" | "sent" | "failed";
+
 export interface ChatMessageDTO {
   id: string;
+  clientMessageId?: string | null;
   conversationId?: string;
   senderId: string;
   content: string;
@@ -78,10 +82,41 @@ export interface ChatMessageDTO {
   taskId: string | null;
   readAt?: string | null;
   createdAt: string;
+  status?: ChatMessageStatus;
   pending?: boolean;
   delivered?: boolean;
   failed?: boolean;
+  retryable?: boolean;
   errorMessage?: string;
+}
+
+export interface OptimisticNewMessageEvent {
+  clientMessageId: string;
+  pending: true;
+  status: "sending";
+  message: ChatMessageDTO;
+  timings?: {
+    authMs: number;
+    broadcastMs: number;
+    serverSentAtMs: number;
+  };
+}
+
+export interface MessagePersistedEvent {
+  clientMessageId: string;
+  message: ChatMessageDTO;
+  wasDuplicate?: boolean;
+  timings?: {
+    persistMs: number;
+    totalPersistenceMs: number;
+  };
+}
+
+export interface MessagePersistenceFailedEvent {
+  clientMessageId: string;
+  conversationId: string;
+  retryable: boolean;
+  message: string;
 }
 
 export interface ChatConversationSummaryDTO {

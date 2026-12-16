@@ -4,6 +4,7 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { canManageProject, resolveTaskMentorId } from "@/lib/project-access";
+import { invalidateChatAuthCache } from "@/lib/services/chat-message.service";
 
 const updateTaskSchema = z.object({
   title: z.string().trim().min(3).max(120).optional(),
@@ -79,6 +80,7 @@ export async function PATCH(
     },
   });
 
+  invalidateChatAuthCache({ projectId: id });
   return NextResponse.json(updated);
 }
 
@@ -95,6 +97,7 @@ export async function DELETE(
 
   const db = prisma as any;
   await db.projectTask.delete({ where: { id: taskId } });
+  invalidateChatAuthCache({ projectId: id });
   return NextResponse.json({ deleted: true });
 }
 

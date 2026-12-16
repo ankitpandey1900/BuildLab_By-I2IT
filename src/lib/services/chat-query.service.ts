@@ -22,6 +22,7 @@ import {
 
 interface LatestMessageWithUnreadRow {
   id: string;
+  clientMessageId: string | null;
   conversationId: string;
   senderId: string;
   content: string;
@@ -78,6 +79,7 @@ function toSidebarTask(task: {
 
 function toMessageDTO(row: {
   id: string;
+  clientMessageId?: string | null;
   conversationId?: string;
   senderId: string;
   content: string;
@@ -89,6 +91,7 @@ function toMessageDTO(row: {
 }): ChatMessageDTO {
   return {
     id: row.id,
+    clientMessageId: row.clientMessageId ?? null,
     conversationId: row.conversationId,
     senderId: row.senderId,
     content: row.content,
@@ -97,6 +100,7 @@ function toMessageDTO(row: {
     taskId: row.taskId,
     readAt: row.readAt ? row.readAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
+    status: "sent",
   };
 }
 
@@ -123,6 +127,7 @@ async function fetchLatestMessagesAndUnreadsForUser(
       msg_base AS (
         SELECT
           m."id",
+          m."clientMessageId",
           m."conversationId",
           m."senderId",
           m."content",
@@ -142,7 +147,7 @@ async function fetchLatestMessagesAndUnreadsForUser(
         WHERE m."deletedAt" IS NULL
       )
       SELECT
-        "id", "conversationId", "senderId", "content", "type",
+        "id", "clientMessageId", "conversationId", "senderId", "content", "type",
         "projectId", "taskId", "readAt", "createdAt", "unreadCount"
       FROM msg_base
       WHERE rn <= ${INITIAL_MESSAGE_LIMIT}
@@ -741,6 +746,7 @@ export async function getConversationMessagesPage(
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       select: {
         id: true,
+        clientMessageId: true,
         conversationId: true,
         senderId: true,
         content: true,

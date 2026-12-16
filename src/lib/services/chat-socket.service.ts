@@ -10,8 +10,10 @@ import {
 } from "@/lib/services/chat-authorization.service";
 import { openOrCreateScopedConversation } from "@/lib/services/chat-conversation.service";
 import {
+  authorizeAndPrepareMessage,
+  isTransientPersistenceError,
   markConversationMessagesRead,
-  sendChatMessage,
+  persistPreparedChatMessage,
 } from "@/lib/services/chat-message.service";
 import {
   AuthenticatedSocketUser,
@@ -129,15 +131,29 @@ function getSocketUser(socket: Socket): AuthenticatedSocketUser {
   return user;
 }
 
+function extractClientMessageId(payload: unknown): string | undefined {
+  if (
+    payload &&
+    typeof payload === "object" &&
+    "clientMessageId" in payload &&
+    typeof (payload as { clientMessageId?: unknown }).clientMessageId === "string"
+  ) {
+    return (payload as { clientMessageId: string }).clientMessageId;
+  }
+  return undefined;
+}
+
 function emitSocketFailure(
   socket: Socket,
   error: unknown,
-  ack?: SocketAck
+  ack?: SocketAck,
+  clientMessageId?: string
 ): void {
   const formatted = formatSocketError(error);
   socket.emit("message:error", {
     message: formatted.message,
     statusCode: formatted.statusCode,
+    ...(clientMessageId ? { clientMessageId } : {}),
   });
   if (typeof ack === "function") {
     ack({
@@ -192,33 +208,122 @@ async function handleConversationOpen(
   }
 }
 
+export interface OptimisticSendDeps {
+  authorizeAndPrepare?: typeof authorizeAndPrepareMessage;
+  persistMessage?: typeof persistPreparedChatMessage;
+}
+
+export async function processOptimisticMessageSend(
+  io: SocketIOServer,
+  socket: Socket,
+  payload: unknown,
+  ack?: SocketAck,
+  deps?: OptimisticSendDeps
+): Promise<void> {
+  const tStart = performance.now();
+  const clientMessageIdFromPayload = extractClientMessageId(payload);
+
+  try {
+    const user = getSocketUser(socket);
+    const authorizeFn = deps?.authorizeAndPrepare ?? authorizeAndPrepareMessage;
+    const persistFn = deps?.persistMessage ?? persistPreparedChatMessage;
+
+    // 1. Validate & authorize server-side BEFORE broadcasting
+    const prepared = await authorizeFn(user.id, payload);
+    const room = getRoomName(prepared.conversationId);
+    await socket.join(room);
+
+    // 2. Broadcast provisional message immediately without waiting for DB persistence
+    const tBroadcastStart = performance.now();
+    const targets = [
+      room,
+      getUserRoomName(prepared.recipientId),
+      getUserRoomName(user.id),
+    ];
+    const provisionalBroadcast = {
+      clientMessageId: prepared.clientMessageId,
+      pending: true as const,
+      status: "sending" as const,
+      message: prepared.provisionalMessage,
+    };
+
+    io.to(targets).emit("message:new-message", provisionalBroadcast);
+    const broadcastMs =
+      Math.round((performance.now() - tBroadcastStart) * 100) / 100;
+
+    // 3. Acknowledge initial acceptance (not yet persisted)
+    if (typeof ack === "function") {
+      ack({
+        ok: true,
+        data: {
+          accepted: true,
+          persisted: false,
+          clientMessageId: prepared.clientMessageId,
+          message: prepared.provisionalMessage,
+          timings: {
+            authMs: prepared.authMs,
+            broadcastMs,
+          },
+        },
+      });
+    }
+
+    // 4. Persist asynchronously in PostgreSQL; emit canonical confirmation or failure
+    void (async () => {
+      try {
+        const persisted = await persistFn(prepared);
+        const totalPersistenceMs =
+          Math.round((performance.now() - tStart) * 100) / 100;
+
+        io.to([
+          room,
+          getUserRoomName(prepared.recipientId),
+          getUserRoomName(user.id),
+        ]).emit("message:persisted", {
+          clientMessageId: prepared.clientMessageId,
+          message: persisted.message,
+          wasDuplicate: persisted.wasDuplicate,
+          timings: {
+            persistMs: persisted.persistMs,
+            totalPersistenceMs,
+          },
+        });
+      } catch (persistError) {
+        console.error("Async chat message persistence failed:", {
+          conversationId: prepared.conversationId,
+          senderId: user.id,
+          clientMessageId: prepared.clientMessageId,
+          error:
+            persistError instanceof Error
+              ? persistError.message
+              : String(persistError),
+        });
+
+        const retryable = isTransientPersistenceError(persistError);
+        io.to(getUserRoomName(user.id)).emit("message:persistence-failed", {
+          clientMessageId: prepared.clientMessageId,
+          conversationId: prepared.conversationId,
+          retryable,
+          message: retryable
+            ? "Message could not be saved"
+            : persistError instanceof ApiError
+            ? persistError.message
+            : "Message could not be saved",
+        });
+      }
+    })();
+  } catch (error) {
+    emitSocketFailure(socket, error, ack, clientMessageIdFromPayload);
+  }
+}
+
 async function handleMessageSend(
   io: SocketIOServer,
   socket: Socket,
   payload: unknown,
   ack?: SocketAck
 ): Promise<void> {
-  try {
-    const user = getSocketUser(socket);
-    const result = await sendChatMessage(user.id, payload);
-
-    const room = getRoomName(result.conversationId);
-    await socket.join(room);
-
-    // Broadcast strictly after DB commit to conversation room + participant user rooms
-    // (Socket.IO deduplicates sockets present in multiple target rooms)
-    io.to([
-      room,
-      getUserRoomName(result.recipientId),
-      getUserRoomName(user.id),
-    ]).emit("message:received", result.message);
-
-    if (typeof ack === "function") {
-      ack({ ok: true, data: { message: result.message } });
-    }
-  } catch (error) {
-    emitSocketFailure(socket, error, ack);
-  }
+  await processOptimisticMessageSend(io, socket, payload, ack);
 }
 
 async function handleMessageRead(

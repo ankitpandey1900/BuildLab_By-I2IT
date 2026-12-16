@@ -277,6 +277,8 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
               showDateDivider || prevMsg?.senderId !== msg.senderId;
 
             const isOutgoing = msg.senderId === currentUserId;
+            const isSending = msg.status === "sending" || Boolean(msg.pending);
+            const isFailed = msg.status === "failed" || Boolean(msg.failed);
             const isDelivered = Boolean(msg.delivered || activeThread.isOnline);
             const contextMeta = msg.taskId
               ? taskLookup.get(msg.taskId)
@@ -294,7 +296,7 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
               : "mt-1";
 
             return (
-              <React.Fragment key={msg.id}>
+              <React.Fragment key={msg.clientMessageId || msg.id}>
                 {showDateDivider && (
                   <div
                     className={`flex items-center gap-3 h-5 ${
@@ -316,8 +318,8 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
                         isFirstInGroup
                           ? "rounded-[14px] rounded-tr-[4px]"
                           : "rounded-[14px]"
-                      } ${msg.pending ? "opacity-85" : ""} ${
-                        msg.failed ? "ring-1 ring-[var(--accent-red)]" : ""
+                      } ${isSending ? "opacity-85" : ""} ${
+                        isFailed ? "ring-1 ring-[var(--accent-red)]" : ""
                       }`}
                     >
                       {contextMeta && (
@@ -333,13 +335,13 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
                         </span>
                         <span className="float-right ml-3 mt-1.5 inline-flex items-center gap-1 text-[11px] leading-none text-[var(--chat-sent-meta)] tabular-nums select-none">
                           <span>{formatMsgTime(msg.createdAt)}</span>
-                          {msg.pending ? (
+                          {isSending ? (
                             <Clock
                               size={11}
                               strokeWidth={2}
                               aria-label="Sending"
                             />
-                          ) : msg.failed ? (
+                          ) : isFailed ? (
                             <AlertCircle
                               size={12}
                               strokeWidth={2}
@@ -368,10 +370,10 @@ export const ConversationMessages: React.FC<ConversationMessagesProps> = ({
                         </span>
                       </div>
                     </div>
-                    {msg.failed && (
+                    {isFailed && (
                       <div className="flex items-center gap-2 mt-1 text-xs text-[var(--accent-red)]">
                         <span>{msg.errorMessage || "Not sent"}</span>
-                        {onRetryMessage && (
+                        {onRetryMessage && msg.retryable !== false && (
                           <button
                             type="button"
                             onClick={() => onRetryMessage(msg)}
