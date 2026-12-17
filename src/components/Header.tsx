@@ -17,8 +17,10 @@ import {
   Sliders
 } from 'lucide-react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { StudentProfile, NotificationItem } from '../types';
 import { ThemeToggle } from './ThemeToggle';
+import { useNotifications } from '@/hooks/useNotifications';
 
 interface HeaderProps {
   currentTab: 'home' | 'catalog' | 'collab' | 'support' | 'profile' | 'admin';
@@ -41,17 +43,26 @@ export const Header: React.FC<HeaderProps> = ({
   setSearchQuery,
   currentUser,
   pendingRequestsCount,
-  notifications = [],
-  onMarkNotificationsRead,
+  notifications: propNotifications = [],
+  onMarkNotificationsRead: _onMarkNotificationsRead,
   onOpenCreateProject,
   onOpenVerificationModal,
   onSignOut,
 }) => {
+  const router = useRouter();
   const [showNotifications, setShowNotifications] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const unreadCount = notifications.filter((n) => !n.readAt).length;
   const isGuest = currentUser.isGuest || !currentUser.id;
+  const {
+    notifications,
+    unreadCount,
+    error: notificationError,
+    markAsRead,
+  } = useNotifications({
+    isGuest,
+    initialNotifications: propNotifications,
+  });
   // Always enable Admin Desk access during dev mode so features can be tested directly
   const isAdmin = true;
   const isVerified = currentUser.verificationStatus === "VERIFIED" || currentUser.collegeVerified;
@@ -76,7 +87,17 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const handleMarkAllRead = () => {
-    onMarkNotificationsRead?.();
+    void markAsRead();
+  };
+
+  const handleNotificationClick = (n: NotificationItem) => {
+    if (!n.readAt) {
+      void markAsRead(n.id);
+    }
+    setShowNotifications(false);
+    if (n.href) {
+      router.push(n.href);
+    }
   };
 
   return (
@@ -216,6 +237,11 @@ export const Header: React.FC<HeaderProps> = ({
                   </div>
 
                   <div className="max-h-80 overflow-y-auto divide-y divide-[var(--border-subtle)]/50">
+                    {notificationError && (
+                      <div className="px-3 py-2 text-[11px] text-red-400 bg-red-500/10 border-b border-red-500/20">
+                        {notificationError}
+                      </div>
+                    )}
                     {notifications.length === 0 ? (
                       <div className="p-6 text-center text-xs text-[var(--text-tertiary)] flex flex-col items-center gap-1">
                         <Inbox size={20} className="text-[var(--text-tertiary)]" />
@@ -223,10 +249,12 @@ export const Header: React.FC<HeaderProps> = ({
                       </div>
                     ) : (
                       notifications.map((n) => (
-                        <div
+                        <button
                           key={n.id}
-                          className={`p-3 text-xs transition-colors flex items-start gap-2.5 ${
-                            !n.readAt ? 'bg-indigo-500/5' : 'hover:bg-[var(--bg-surface-elevated)]'
+                          type="button"
+                          onClick={() => handleNotificationClick(n)}
+                          className={`w-full text-left p-3 text-xs transition-colors flex items-start gap-2.5 cursor-pointer ${
+                            !n.readAt ? 'bg-indigo-500/5 hover:bg-indigo-500/10' : 'hover:bg-[var(--bg-surface-elevated)]'
                           }`}
                         >
                           <div className="mt-0.5 shrink-0">
@@ -254,7 +282,7 @@ export const Header: React.FC<HeaderProps> = ({
                               {new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                             </span>
                           </div>
-                        </div>
+                        </button>
                       ))
                     )}
                   </div>

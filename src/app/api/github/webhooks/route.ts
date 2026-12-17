@@ -1,17 +1,16 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
 
-const db = prisma as any;
-
-function verifySignature(rawBody: string, signatureHeader: string | null, secret?: string): boolean {
-  if (!secret) {
-    // If webhook secret isn't configured in environment, allow testing in development
-    return true;
-  }
-  if (!signatureHeader) {
+function verifyWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | null,
+  secret: string
+): boolean {
+  if (!secret || !signatureHeader) {
     return false;
   }
 
@@ -20,28 +19,41 @@ function verifySignature(rawBody: string, signatureHeader: string | null, secret
     return false;
   }
 
-  const expectedSignature = parts[1];
-  const computedSignature = crypto
-    .createHmac("sha256", secret)
-    .update(rawBody, "utf8")
-    .digest("hex");
-
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature, "hex"),
-      Buffer.from(computedSignature, "hex")
-    );
-  } catch {
+  const providedHex = parts[1];
+  if (!/^[0-9a-fA-F]{64}$/.test(providedHex)) {
     return false;
   }
+
+  const computedDigest = crypto
+    .createHmac("sha256", secret)
+    .update(rawBody, "utf8")
+    .digest();
+  const providedDigest = Buffer.from(providedHex, "hex");
+
+  if (providedDigest.length !== computedDigest.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(providedDigest, computedDigest);
 }
 
-async function findStudentByGitHubOrEmail(githubUsername?: string | null, email?: string | null) {
-  if (githubUsername) {
-    const account = await db.account.findFirst({
+async function findStudentByGitHubOrEmail(
+  githubUsername?: string | null,
+  email?: string | null,
+  githubUserId?: number | string | null
+) {
+  const identifiers = [
+    githubUserId !== undefined && githubUserId !== null ? String(githubUserId) : null,
+    githubUsername || null,
+  ].filter((v): v is string => Boolean(v));
+
+  if (identifiers.length > 0) {
+    const account = await prisma.account.findFirst({
       where: {
         providerId: "github",
-        accountId: { equals: githubUsername, mode: "insensitive" },
+        OR: identifiers.map((id) => ({
+          accountId: { equals: id, mode: "insensitive" as const },
+        })),
       },
       include: { user: true },
     });
@@ -49,7 +61,7 @@ async function findStudentByGitHubOrEmail(githubUsername?: string | null, email?
   }
 
   if (email) {
-    const user = await db.user.findFirst({
+    const user = await prisma.user.findFirst({
       where: { email: { equals: email, mode: "insensitive" } },
     });
     if (user) return user;
@@ -62,37 +74,64 @@ async function findProjectByRepo(repoFullName?: string | null, repoHtmlUrl?: str
   if (!repoFullName && !repoHtmlUrl) return null;
 
   const repoName = repoFullName ? repoFullName.split("/").pop() : "";
+  const orConditions: Prisma.ProjectWhereInput[] = [];
+  if (repoHtmlUrl) {
+    orConditions.push({ repositoryUrl: { equals: repoHtmlUrl, mode: "insensitive" } });
+  }
+  if (repoFullName) {
+    orConditions.push({ repositoryUrl: { contains: repoFullName, mode: "insensitive" } });
+  }
+  if (repoName) {
+    orConditions.push({ repositoryUrl: { contains: repoName, mode: "insensitive" } });
+  }
 
-  return db.project.findFirst({
+  return prisma.project.findFirst({
     where: {
-      OR: [
-        repoHtmlUrl ? { repositoryUrl: { equals: repoHtmlUrl, mode: "insensitive" } } : undefined,
-        repoFullName ? { repositoryUrl: { contains: repoFullName, mode: "insensitive" } } : undefined,
-        repoName ? { repositoryUrl: { contains: repoName, mode: "insensitive" } } : undefined,
-      ].filter(Boolean) as any,
+      OR: orConditions,
     },
   });
 }
 
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: string }).code === "P2002"
+  );
+}
+
 export async function POST(request: Request) {
-  const deliveryId = request.headers.get("x-github-delivery") || `delivery_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const event = request.headers.get("x-github-event") || "unknown";
+  // 1. Fail closed if webhook secret is missing
+  const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET?.trim();
+  if (!webhookSecret) {
+    return NextResponse.json(
+      { message: "GitHub webhook secret is not configured." },
+      { status: 500 }
+    );
+  }
+
+  // 2. Read raw body before any JSON parsing & verify HMAC-SHA256 signature
+  const rawBody = await request.text();
   const signature = request.headers.get("x-hub-signature-256");
 
-  const rawBody = await request.text();
-
-  // 1. Signature Verification
-  const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET;
-  if (webhookSecret && !verifySignature(rawBody, signature, webhookSecret)) {
+  if (!verifyWebhookSignature(rawBody, signature, webhookSecret)) {
     return NextResponse.json({ message: "Invalid webhook signature." }, { status: 401 });
   }
 
-  // 2. Idempotency Check
-  const existingDelivery = await db.webhookDelivery.findUnique({
+  const deliveryId = request.headers.get("x-github-delivery")?.trim();
+  if (!deliveryId) {
+    return NextResponse.json({ message: "Missing x-github-delivery header." }, { status: 400 });
+  }
+
+  const event = request.headers.get("x-github-event") || "unknown";
+
+  // 3. Deduplicate WebhookDelivery atomically before attributing contributions
+  const existingDelivery = await prisma.webhookDelivery.findUnique({
     where: { id: deliveryId },
   });
 
-  if (existingDelivery && existingDelivery.status === "processed") {
+  if (existingDelivery) {
     return NextResponse.json({
       message: "Webhook event already processed.",
       deliveryId,
@@ -100,22 +139,30 @@ export async function POST(request: Request) {
     });
   }
 
-  // Record initial delivery
-  if (!existingDelivery) {
-    await db.webhookDelivery.create({
+  try {
+    await prisma.webhookDelivery.create({
       data: {
         id: deliveryId,
         event,
         status: "received",
       },
     });
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      return NextResponse.json({
+        message: "Webhook event already processed.",
+        deliveryId,
+        status: "duplicate",
+      });
+    }
+    throw err;
   }
 
-  let payload: any;
+  let payload: Record<string, any>;
   try {
     payload = JSON.parse(rawBody);
   } catch {
-    await db.webhookDelivery.update({
+    await prisma.webhookDelivery.update({
       where: { id: deliveryId },
       data: { status: "error", error: "Invalid JSON payload" },
     });
@@ -125,9 +172,8 @@ export async function POST(request: Request) {
   let contributionsRecorded = 0;
 
   try {
-    // 3. Process Webhook Event Types
     if (event === "ping") {
-      await db.webhookDelivery.update({
+      await prisma.webhookDelivery.update({
         where: { id: deliveryId },
         data: { status: "processed", processedAt: new Date() },
       });
@@ -143,14 +189,17 @@ export async function POST(request: Request) {
       for (const commit of commits) {
         const authorUsername = commit.author?.username || payload.sender?.login;
         const authorEmail = commit.author?.email;
-        const user = await findStudentByGitHubOrEmail(authorUsername, authorEmail);
+        const senderId =
+          !commit.author?.username || commit.author.username === payload.sender?.login
+            ? payload.sender?.id
+            : null;
+        const user = await findStudentByGitHubOrEmail(authorUsername, authorEmail, senderId);
 
         if (user) {
           const sha = commit.id || commit.sha;
           const title = (commit.message || "Commit to repository").split("\n")[0].slice(0, 150);
 
-          // Check duplicate contribution record
-          const existingContrib = await db.verifiedContribution.findFirst({
+          const existingContrib = await prisma.verifiedContribution.findFirst({
             where: {
               userId: user.id,
               type: "commit_pushed",
@@ -159,7 +208,7 @@ export async function POST(request: Request) {
           });
 
           if (!existingContrib) {
-            await db.verifiedContribution.create({
+            await prisma.verifiedContribution.create({
               data: {
                 userId: user.id,
                 projectId: project?.id,
@@ -185,14 +234,15 @@ export async function POST(request: Request) {
       if (action === "closed" && isMerged) {
         const pr = payload.pull_request;
         const authorUsername = pr.user?.login;
-        const user = await findStudentByGitHubOrEmail(authorUsername);
+        const authorId = pr.user?.id;
+        const user = await findStudentByGitHubOrEmail(authorUsername, null, authorId);
 
         if (user) {
           const title = `PR #${pr.number}: ${pr.title || "Merged Pull Request"}`.slice(0, 150);
           const sha = pr.merge_commit_sha || pr.head?.sha;
           const externalUrl = pr.html_url;
 
-          const existingContrib = await db.verifiedContribution.findFirst({
+          const existingContrib = await prisma.verifiedContribution.findFirst({
             where: {
               userId: user.id,
               type: "pr_merged",
@@ -201,7 +251,7 @@ export async function POST(request: Request) {
           });
 
           if (!existingContrib) {
-            await db.verifiedContribution.create({
+            await prisma.verifiedContribution.create({
               data: {
                 userId: user.id,
                 projectId: project?.id,
@@ -218,8 +268,7 @@ export async function POST(request: Request) {
             });
             contributionsRecorded++;
 
-            // Create verified notification for the student
-            await db.notification.create({
+            await prisma.notification.create({
               data: {
                 userId: user.id,
                 type: "verified_contribution",
@@ -236,13 +285,14 @@ export async function POST(request: Request) {
       if (action === "closed") {
         const issue = payload.issue;
         const closerUsername = payload.sender?.login || issue.user?.login;
-        const user = await findStudentByGitHubOrEmail(closerUsername);
+        const closerId = payload.sender?.id || issue.user?.id;
+        const user = await findStudentByGitHubOrEmail(closerUsername, null, closerId);
 
         if (user) {
           const title = `Issue #${issue.number}: ${issue.title || "Resolved Issue"}`.slice(0, 150);
           const externalUrl = issue.html_url;
 
-          const existingContrib = await db.verifiedContribution.findFirst({
+          const existingContrib = await prisma.verifiedContribution.findFirst({
             where: {
               userId: user.id,
               type: "issue_resolved",
@@ -251,7 +301,7 @@ export async function POST(request: Request) {
           });
 
           if (!existingContrib) {
-            await db.verifiedContribution.create({
+            await prisma.verifiedContribution.create({
               data: {
                 userId: user.id,
                 projectId: project?.id,
@@ -274,14 +324,15 @@ export async function POST(request: Request) {
       if (action === "submitted") {
         const review = payload.review;
         const reviewerUsername = review.user?.login;
-        const user = await findStudentByGitHubOrEmail(reviewerUsername);
+        const reviewerId = review.user?.id;
+        const user = await findStudentByGitHubOrEmail(reviewerUsername, null, reviewerId);
 
         if (user) {
           const pr = payload.pull_request;
           const title = `Code review on PR #${pr.number}: ${pr.title || "Pull Request"}`.slice(0, 150);
           const externalUrl = review.html_url || pr.html_url;
 
-          const existingContrib = await db.verifiedContribution.findFirst({
+          const existingContrib = await prisma.verifiedContribution.findFirst({
             where: {
               userId: user.id,
               type: "code_review",
@@ -290,7 +341,7 @@ export async function POST(request: Request) {
           });
 
           if (!existingContrib) {
-            await db.verifiedContribution.create({
+            await prisma.verifiedContribution.create({
               data: {
                 userId: user.id,
                 projectId: project?.id,
@@ -310,8 +361,7 @@ export async function POST(request: Request) {
       }
     }
 
-    // Mark delivery as processed
-    await db.webhookDelivery.update({
+    await prisma.webhookDelivery.update({
       where: { id: deliveryId },
       data: {
         status: "processed",
@@ -319,8 +369,7 @@ export async function POST(request: Request) {
       },
     });
 
-    // Log audit event
-    await db.auditEvent.create({
+    await prisma.auditEvent.create({
       data: {
         action: "github.webhook_processed",
         target: event,
@@ -338,17 +387,18 @@ export async function POST(request: Request) {
       event,
       contributionsRecorded,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "Unknown error";
     console.error("GitHub webhook processing error:", error);
-    await db.webhookDelivery.update({
+    await prisma.webhookDelivery.update({
       where: { id: deliveryId },
       data: {
         status: "error",
-        error: error.message || "Unknown error",
+        error: message,
       },
     });
     return NextResponse.json(
-      { message: "Webhook processed with errors.", error: error.message },
+      { message: "Webhook processed with errors.", error: message },
       { status: 500 }
     );
   }

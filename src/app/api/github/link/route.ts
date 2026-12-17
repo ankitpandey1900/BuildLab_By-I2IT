@@ -1,92 +1,121 @@
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { auth } from "@/lib/auth";
+import { ConflictError, UnauthorizedError, BadRequestError, handleApiError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
+import { assertRateLimitAsync } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
-const db = prisma as any;
+const MANUAL_LINK_DISABLED_MESSAGE =
+  "Direct username linking is disabled. Connect via GitHub OAuth.";
 
-const linkSchema = z.object({
-  githubUsername: z
-    .string()
-    .trim()
-    .min(1)
-    .max(39)
-    .regex(/^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$/, "Invalid GitHub username format."),
-});
-
-export async function POST(request: Request) {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) {
-    return NextResponse.json({ message: "Sign in required." }, { status: 401 });
-  }
-
-  const body = await request.json().catch(() => null);
-  const parsed = linkSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { message: parsed.error.issues[0]?.message || "Invalid GitHub username." },
-      { status: 400 }
-    );
-  }
-
-  const { githubUsername } = parsed.data;
-
-  // Check if account already exists for another user
-  const existingOther = await db.account.findFirst({
-    where: {
-      providerId: "github",
-      accountId: { equals: githubUsername, mode: "insensitive" },
-      userId: { not: session.user.id },
-    },
-  });
-
-  if (existingOther) {
-    return NextResponse.json(
-      { message: "This GitHub account is already connected to another student profile." },
-      { status: 409 }
-    );
-  }
-
-  // Upsert user's GitHub account record
-  const existingUserAccount = await db.account.findFirst({
-    where: {
-      userId: session.user.id,
-      providerId: "github",
-    },
-  });
-
-  if (existingUserAccount) {
-    await db.account.update({
-      where: { id: existingUserAccount.id },
-      data: { accountId: githubUsername },
-    });
-  } else {
-    await db.account.create({
-      data: {
-        id: `github_${session.user.id}`,
-        userId: session.user.id,
-        providerId: "github",
-        accountId: githubUsername,
-      },
-    });
-  }
-
-  // Audit event
-  await db.auditEvent.create({
-    data: {
-      actorId: session.user.id,
-      action: "github.account_linked",
-      target: githubUsername,
-    },
-  });
-
-  return NextResponse.json({
-    success: true,
-    connected: true,
-    githubUsername,
-  });
+interface GitHubUserResponse {
+  id: number;
+  login: string;
 }
 
+export async function POST(request: Request) {
+  try {
+    const session = await auth.api.getSession({ headers: await headers() });
+    if (!session?.user?.id) {
+      throw new UnauthorizedError("Sign in required.");
+    }
+
+    await assertRateLimitAsync(
+      `github-link:${session.user.id}`,
+      10,
+      60 * 1000,
+      "Too many GitHub link attempts. Please wait before retrying."
+    );
+
+    const body = await request.json().catch(() => null);
+    if (
+      body &&
+      typeof body === "object" &&
+      "githubUsername" in body &&
+      body.githubUsername !== undefined
+    ) {
+      throw new BadRequestError(MANUAL_LINK_DISABLED_MESSAGE);
+    }
+
+    const oauthAccount = await prisma.account.findFirst({
+      where: {
+        userId: session.user.id,
+        providerId: "github",
+        accessToken: { not: null },
+      },
+      select: {
+        id: true,
+        accountId: true,
+        accessToken: true,
+      },
+    });
+
+    if (!oauthAccount?.accessToken) {
+      throw new BadRequestError(MANUAL_LINK_DISABLED_MESSAGE);
+    }
+
+    const ghResponse = await fetch("https://api.github.com/user", {
+      headers: {
+        Authorization: `Bearer ${oauthAccount.accessToken}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "BuildLab-I2IT",
+      },
+    });
+
+    if (!ghResponse.ok) {
+      throw new BadRequestError(
+        "Unable to verify your GitHub OAuth token. Please reconnect via GitHub OAuth."
+      );
+    }
+
+    const ghUser = (await ghResponse.json()) as Partial<GitHubUserResponse>;
+    if (!ghUser?.id || !ghUser?.login) {
+      throw new BadRequestError(
+        "GitHub OAuth verification returned an incomplete profile."
+      );
+    }
+
+    const providerUserId = String(ghUser.id);
+    const verifiedLogin = ghUser.login;
+
+    const existingOther = await prisma.account.findFirst({
+      where: {
+        providerId: "github",
+        userId: { not: session.user.id },
+        OR: [
+          { accountId: { equals: providerUserId, mode: "insensitive" } },
+          { accountId: { equals: verifiedLogin, mode: "insensitive" } },
+        ],
+      },
+      select: { id: true },
+    });
+
+    if (existingOther) {
+      throw new ConflictError(
+        "This GitHub account is already connected to another student profile."
+      );
+    }
+
+    await prisma.auditEvent.create({
+      data: {
+        actorId: session.user.id,
+        action: "github.account_linked",
+        target: verifiedLogin,
+        metadata: {
+          login: verifiedLogin,
+          providerUserId,
+        },
+      },
+    });
+
+    return NextResponse.json({
+      success: true,
+      connected: true,
+      githubUsername: verifiedLogin,
+    });
+  } catch (error) {
+    return handleApiError(error);
+  }
+}

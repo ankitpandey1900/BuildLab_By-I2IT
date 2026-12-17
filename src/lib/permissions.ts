@@ -13,8 +13,15 @@ export type PlatformRole = (typeof platformRoles)[number];
 
 export const ALLOWED_ADMIN_ROLES = ["admin", "lead", "faculty", "reviewer", "moderator"] as const;
 
-export const canManagePlatform = (role: string) => role === "moderator" || role === "admin";
-export const canReviewSupport = (role: string) => role === "reviewer" || canManagePlatform(role);
+export const canManagePlatform = (role: string) => {
+  const normalized = (role || "").trim().toLowerCase();
+  return normalized === "moderator" || normalized === "admin";
+};
+
+export const canReviewSupport = (role: string) => {
+  const normalized = (role || "").trim().toLowerCase();
+  return normalized === "reviewer" || canManagePlatform(normalized);
+};
 export const canVerifyStudents = (role: string) => 
   ALLOWED_ADMIN_ROLES.some((allowed) => allowed.toLowerCase() === (role || "").toLowerCase());
 

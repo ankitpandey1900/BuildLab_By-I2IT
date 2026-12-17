@@ -30,6 +30,7 @@ import {
 import { CardSpotlight } from './ui/card-spotlight';
 import { TechBadge } from './ui/TechBadge';
 import { TechIcon } from './ui/TechIcon';
+import { authClient } from '@/lib/auth-client';
 
 interface ProfileViewProps {
   user: StudentProfile;
@@ -44,49 +45,79 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   user,
   projects = [],
   onSelectProject,
-  onToggleGithub,
+  onToggleGithub: _onToggleGithub,
   onUpdateUser,
   onOpenVerificationModal
 }) => {
   const [showDisconnectModal, setShowDisconnectModal] = useState(false);
   const [showConnectModal, setShowConnectModal] = useState(false);
-  const [connectUsername, setConnectUsername] = useState('');
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
+  const [disconnectError, setDisconnectError] = useState<string | null>(null);
+  const [githubConnected, setGithubConnected] = useState(user.githubConnected);
+  const [githubUsername, setGithubUsername] = useState(user.githubUsername);
+  const [profileToast, setProfileToast] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'contributions' | 'projects' | 'skills'>('contributions');
   const [selectedContributionFilter, setSelectedContributionFilter] = useState<'all' | 'pr_merged' | 'issue_resolved' | 'code_review'>('all');
   const [copiedSha, setCopiedSha] = useState<string | null>(null);
   const [copiedProfile, setCopiedProfile] = useState(false);
 
-  const handleConnectGithub = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!connectUsername.trim()) return;
+  React.useEffect(() => {
+    setGithubConnected(user.githubConnected);
+    setGithubUsername(user.githubUsername);
+  }, [user.githubConnected, user.githubUsername]);
+
+  const showLocalToast = (message: string) => {
+    setProfileToast(message);
+    window.setTimeout(() => {
+      setProfileToast((current) => (current === message ? null : current));
+    }, 3500);
+  };
+
+  const handleConnectGithub = async () => {
     setConnectBusy(true);
     setConnectError(null);
     try {
-      const res = await fetch('/api/github/link', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ githubUsername: connectUsername.trim() }),
+      const result = await authClient.linkSocial({
+        provider: 'github',
+        callbackURL: '/dashboard',
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setConnectError(data.message || 'Unable to connect GitHub account.');
+      if (result && typeof result === 'object' && 'error' in result && result.error) {
+        const errObj = result.error as { message?: string };
+        setConnectError(errObj.message || 'Unable to start GitHub OAuth flow.');
         setConnectBusy(false);
+      }
+    } catch {
+      setConnectError('Failed to initiate GitHub OAuth connection.');
+      setConnectBusy(false);
+    }
+  };
+
+  const handleDisconnectGithub = async () => {
+    setDisconnectBusy(true);
+    setDisconnectError(null);
+    try {
+      const res = await fetch('/api/github', { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setDisconnectError(data?.message || 'Unable to disconnect GitHub account.');
+        setDisconnectBusy(false);
         return;
       }
-      if (onUpdateUser) {
-        onUpdateUser({
-          githubConnected: true,
-          githubUsername: connectUsername.trim(),
-        });
-      }
-      setShowConnectModal(false);
-      window.location.reload();
+      setGithubConnected(false);
+      setGithubUsername(undefined);
+      onUpdateUser?.({
+        githubConnected: false,
+        githubUsername: undefined,
+      });
+      setShowDisconnectModal(false);
+      showLocalToast('GitHub account disconnected.');
     } catch {
-      setConnectError('Failed to connect GitHub account.');
-      setConnectBusy(false);
+      setDisconnectError('Network error while disconnecting GitHub.');
+    } finally {
+      setDisconnectBusy(false);
     }
   };
 
@@ -241,6 +272,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">
+      {profileToast && (
+        <div className="toast-clean">
+          <Check size={14} color="var(--accent-primary)" />
+          <span>{profileToast}</span>
+        </div>
+      )}
       {/* 1. Developer Hero Header with Cover Accent */}
       <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl overflow-hidden shadow-sm">
         {/* Cover Gradient Banner */}
@@ -368,17 +405,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <span>Available {user.weeklyAvailabilityHours}h / week for open-source</span>
               </span>
 
-              {user.githubConnected ? (
+              {githubConnected ? (
                 <div className="inline-flex items-center gap-1.5">
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-[11px] font-mono">
                     <GitPullRequest size={12} className="text-[var(--accent-primary)]" />
-                    <span>github.com/{user.githubUsername}</span>
+                    <span>github.com/{githubUsername}</span>
                     <span className="text-[9px] px-1 rounded bg-emerald-500/10 text-emerald-400 font-medium">
                       Verified
                     </span>
                   </span>
                   <button
-                    onClick={() => setShowDisconnectModal(true)}
+                    onClick={() => {
+                      setDisconnectError(null);
+                      setShowDisconnectModal(true);
+                    }}
                     className="text-[10.5px] text-[var(--text-tertiary)] hover:text-red-400 font-mono transition-colors cursor-pointer px-1 py-0.5"
                     title="Disconnect GitHub account"
                   >
@@ -387,11 +427,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </div>
               ) : (
                 <button
-                  onClick={() => setShowConnectModal(true)}
+                  onClick={() => {
+                    setConnectError(null);
+                    setShowConnectModal(true);
+                  }}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-500 text-[11px] font-mono hover:bg-amber-500/20 transition-colors cursor-pointer"
                 >
                   <Link2 size={12} />
-                  <span>Link GitHub Account</span>
+                  <span>Connect with GitHub</span>
                 </button>
               )}
 
@@ -600,13 +643,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto leading-relaxed">
                 Connect your GitHub handle above, then push commits or merge pull requests to any campus repository. Verified GitHub webhook deliveries will automatically record cryptographically signed receipts here.
               </p>
-              {!user.githubConnected && (
+              {!githubConnected && (
                 <button
-                  onClick={() => setShowConnectModal(true)}
+                  onClick={() => {
+                    setConnectError(null);
+                    setShowConnectModal(true);
+                  }}
                   className="btn btn-primary btn-sm text-xs mt-2"
                 >
                   <Link2 size={12} />
-                  <span>Link GitHub Account</span>
+                  <span>Connect with GitHub</span>
                 </button>
               )}
             </div>
@@ -1125,29 +1171,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleConnectGithub} className="space-y-4 pt-3">
+            <div className="space-y-4 pt-3">
               <div className="text-xs text-[var(--text-secondary)] space-y-3">
                 <p className="leading-relaxed">
-                  Connect your GitHub profile to receive cryptographically verified contribution receipts for commits, pull requests, and code reviews across campus projects.
+                  Authorize BuildLab with GitHub OAuth to verify ownership of your GitHub identity and receive cryptographically signed contribution receipts for commits, pull requests, and reviews.
                 </p>
-                <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-[var(--text-primary)]">
-                    GitHub Username
-                  </label>
-                  <div className="relative">
-                    <span className="absolute left-3 top-2.5 text-[var(--text-tertiary)] text-xs font-mono">
-                      @
-                    </span>
-                    <input
-                      type="text"
-                      required
-                      value={connectUsername}
-                      onChange={(e) => setConnectUsername(e.target.value)}
-                      placeholder="e.g. your-github-handle"
-                      className="w-full bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-lg pl-8 pr-3 py-2 text-xs text-[var(--text-pure)] font-mono outline-none focus:border-[var(--accent-primary)] focus:ring-1 focus:ring-[var(--accent-primary)] transition-all"
-                    />
-                  </div>
-                </div>
                 {connectError && (
                   <p className="text-red-400 text-[11px] bg-red-500/10 border border-red-500/20 p-2 rounded-lg">{connectError}</p>
                 )}
@@ -1161,14 +1189,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   Cancel
                 </button>
                 <button
-                  type="submit"
-                  disabled={connectBusy || !connectUsername.trim()}
+                  type="button"
+                  disabled={connectBusy}
+                  onClick={handleConnectGithub}
                   className="btn btn-primary btn-sm text-xs cursor-pointer shadow-sm"
                 >
-                  {connectBusy ? 'Connecting…' : 'Link Account'}
+                  {connectBusy ? 'Redirecting…' : 'Connect with GitHub'}
                 </button>
               </div>
-            </form>
+            </div>
           </div>
         </div>
       )}
@@ -1209,10 +1238,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <li>Existing verified records remain permanent on your portfolio.</li>
                 <li>Future commits will pause automatic webhook synchronization.</li>
               </ul>
+              {disconnectError && (
+                <p className="text-red-400 text-[11px] bg-red-500/10 border border-red-500/20 p-2 rounded-lg">
+                  {disconnectError}
+                </p>
+              )}
             </div>
             <div className="pt-3 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2.5">
               <button 
                 type="button"
+                disabled={disconnectBusy}
                 className="btn btn-secondary btn-sm text-xs cursor-pointer" 
                 onClick={() => setShowDisconnectModal(false)}
               >
@@ -1220,13 +1255,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </button>
               <button 
                 type="button"
+                disabled={disconnectBusy}
                 className="btn btn-sm text-xs bg-red-600 hover:bg-red-700 text-white border-transparent cursor-pointer shadow-sm"
-                onClick={() => {
-                  onToggleGithub();
-                  setShowDisconnectModal(false);
-                }}
+                onClick={handleDisconnectGithub}
               >
-                Disconnect
+                {disconnectBusy ? 'Disconnecting…' : 'Disconnect'}
               </button>
             </div>
           </div>
