@@ -13,3 +13,4 @@ We follow the standard [Michael Nygard ADR format](https://cognitect.com/blog/20
 | [ADR-0003](./0003-dual-supabase-connection-pooler-strategy.md) | Dual PostgreSQL Connection Poolers (Transaction vs Session Mode) | **Accepted** | 2026-10-29 |
 | [ADR-0004](./0004-evidence-based-git-contribution-verification.md) | Evidence-Based Contribution Verification via GitHub Commit Signatures | **Accepted** | 2026-10-30 |
 | [ADR-0005](./0005-admin-verification-desk-and-audit-logging.md) | Admin Campus Verification Desk & Immutable Audit Logging Pattern | **Accepted** | 2026-10-31 |
+| [ADR-0006](./0006-json-normalization-and-indexes.md) | JSON Normalization Boundary and Index Strategy | **Accepted** | 2026-12-17 |

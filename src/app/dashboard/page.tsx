@@ -7,6 +7,7 @@ import { prisma } from "@/lib/prisma";
 import { parseList } from "@/lib/project-access";
 import {
   DASHBOARD_PROJECT_BATCH_SIZE,
+  fetchAuthorizedArchivedProjects,
   fetchDashboardProjectsBatch,
 } from "@/lib/dashboard-projects";
 
@@ -67,6 +68,7 @@ export default async function DashboardPage() {
     fetchDashboardProjectsBatch({
       take: DASHBOARD_PROJECT_BATCH_SIZE,
       skip: 0,
+      userId,
     }),
   ]);
 
@@ -81,6 +83,10 @@ export default async function DashboardPage() {
   };
 
   const dbUser = activeUser as any;
+  const archivedProjects = await fetchAuthorizedArchivedProjects({
+    userId,
+    userRole: dbUser.role,
+  });
   const githubUsername =
     githubAccount && !githubAccount.accessToken && !/^\d+$/.test(githubAccount.accountId)
       ? githubAccount.accountId
@@ -159,6 +165,7 @@ export default async function DashboardPage() {
     <App
       initialUser={profile}
       initialProjects={projectBatch.projects}
+      initialArchivedProjects={archivedProjects}
       initialHasMoreProjects={projectBatch.hasMore}
       initialRequests={collaborationRequests}
       initialNotifications={notifications}

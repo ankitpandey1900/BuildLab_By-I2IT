@@ -1,109 +1,249 @@
 import { headers } from "next/headers";
 import { NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  UnauthorizedError,
+  handleApiError,
+  readJsonBody,
+} from "@/lib/errors";
+import { canReviewSupport } from "@/lib/permissions";
+import { parseList } from "@/lib/project-access";
 
 export const dynamic = "force-dynamic";
 
-const db = prisma as any;
+const supportStatusEnum = z.enum([
+  "submitted",
+  "under_review",
+  "changes_requested",
+  "approved",
+  "declined",
+  "deferred",
+  "withdrawn",
+]);
 
 const submitAppSchema = z.object({
-  projectId: z.string().min(1),
-  problem: z.string().trim().max(2000).optional(),
-  targetAudience: z.string().trim().max(500).optional(),
-  requestedSupport: z.array(z.string().trim()).optional(),
-  risksAndMitigations: z.string().trim().max(2000).optional(),
-  nextMilestone: z.string().trim().max(500).optional(),
+  projectId: z.string().trim().min(1, "projectId is required."),
+  problem: z.string().trim().min(1, "Problem statement is required.").max(2000),
+  targetAudience: z.string().trim().min(1, "Target audience is required.").max(500),
+  requestedSupport: z
+    .array(z.string().trim().min(1, "Requested support items cannot be empty.").max(120))
+    .min(1, "At least one requested support item is required.")
+    .max(15),
+  risksAndMitigations: z
+    .string()
+    .trim()
+    .min(1, "Risks and mitigations are required.")
+    .max(2000),
+  nextMilestone: z.string().trim().min(1, "Next milestone is required.").max(500),
 });
 
-export async function GET() {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) return NextResponse.json({ message: "Sign in required." }, { status: 401 });
+const SUBMITTER_MEMBER_ROLES = new Set(["maintainer", "lead"]);
 
-  const applications = await db.supportApplication.findMany({
-    include: {
-      project: {
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          ownerId: true,
-          repositoryUrl: true,
-        },
-      },
-    },
-    orderBy: { updatedAt: "desc" },
+function serializeSupportApplication<T extends { requestedSupport: string }>(application: T) {
+  return {
+    ...application,
+    requestedSupport: parseList(application.requestedSupport),
+  };
+}
+
+async function getAuthenticatedCaller() {
+  const session = await auth.api.getSession({ headers: await headers() });
+  if (!session?.user?.id) {
+    throw new UnauthorizedError("Sign in required.");
+  }
+
+  const caller = await prisma.user.findUnique({
+    where: { id: session.user.id },
+    select: { id: true, role: true },
   });
 
-  return NextResponse.json(applications);
+  if (!caller) {
+    throw new UnauthorizedError("Sign in required.");
+  }
+
+  return caller;
+}
+
+export async function GET(request: Request) {
+  try {
+    const caller = await getAuthenticatedCaller();
+
+    const rawStatus = new URL(request.url).searchParams.get("status")?.trim();
+    let statusFilter: z.infer<typeof supportStatusEnum> | undefined;
+    if (rawStatus) {
+      const parsedStatus = supportStatusEnum.safeParse(rawStatus);
+      if (!parsedStatus.success) {
+        throw new BadRequestError("Invalid support application status filter.");
+      }
+      statusFilter = parsedStatus.data;
+    }
+
+    const isReviewerOrAdmin = canReviewSupport(caller.role);
+
+    const where: Prisma.SupportApplicationWhereInput = {
+      ...(statusFilter ? { status: statusFilter } : {}),
+      ...(isReviewerOrAdmin
+        ? {}
+        : {
+            project: {
+              OR: [
+                { ownerId: caller.id },
+                {
+                  members: {
+                    some: {
+                      userId: caller.id,
+                      OR: [
+                        { role: { equals: "maintainer", mode: "insensitive" } },
+                        { role: { equals: "lead", mode: "insensitive" } },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+    };
+
+    const applications = await prisma.supportApplication.findMany({
+      where,
+      include: {
+        project: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            ownerId: true,
+            repositoryUrl: true,
+          },
+        },
+      },
+      orderBy: { updatedAt: "desc" },
+    });
+
+    return NextResponse.json(applications.map(serializeSupportApplication));
+  } catch (error) {
+    return handleApiError(error);
+  }
 }
 
 export async function POST(request: Request) {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) return NextResponse.json({ message: "Sign in required." }, { status: 401 });
+  try {
+    const caller = await getAuthenticatedCaller();
 
-  const body = await request.json().catch(() => null);
-  const parsed = submitAppSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { message: parsed.error.issues[0]?.message || "Invalid application data." },
-      { status: 400 }
-    );
-  }
+    const body = await readJsonBody(request);
+    const parsed = submitAppSchema.parse(body);
 
-  const { projectId, problem, targetAudience, requestedSupport, risksAndMitigations, nextMilestone } = parsed.data;
-
-  const project = await db.project.findUnique({
-    where: { id: projectId },
-    include: { members: true },
-  });
-
-  if (!project) {
-    return NextResponse.json({ message: "Project not found." }, { status: 404 });
-  }
-
-  const isOwnerOrMember =
-    project.ownerId === session.user.id ||
-    project.members.some((m: any) => m.userId === session.user.id);
-
-  if (!isOwnerOrMember) {
-    return NextResponse.json(
-      { message: "Only project maintainers can apply for community support." },
-      { status: 403 }
-    );
-  }
-
-  const application = await db.supportApplication.upsert({
-    where: { projectId },
-    update: {
-      status: "submitted",
-      problem: problem ?? project.problemStatement,
-      targetAudience: targetAudience ?? "Campus Engineering Community",
-      requestedSupport: requestedSupport ? JSON.stringify(requestedSupport) : JSON.stringify(["College GitHub Org Admission", "Mentorship", "Testing Hardware"]),
-      risksAndMitigations: risksAndMitigations ?? "Regular milestone check-ins with college community leads.",
-      nextMilestone: nextMilestone ?? "Deploy live prototype on college staging server.",
-      updatedAt: new Date(),
-    },
-    create: {
+    const {
       projectId,
-      status: "submitted",
-      problem: problem ?? project.problemStatement,
-      targetAudience: targetAudience ?? "Campus Engineering Community",
-      requestedSupport: requestedSupport ? JSON.stringify(requestedSupport) : JSON.stringify(["College GitHub Org Admission", "Mentorship", "Testing Hardware"]),
-      risksAndMitigations: risksAndMitigations ?? "Regular milestone check-ins with college community leads.",
-      nextMilestone: nextMilestone ?? "Deploy live prototype on college staging server.",
-    },
-  });
+      problem,
+      targetAudience,
+      requestedSupport,
+      risksAndMitigations,
+      nextMilestone,
+    } = parsed;
 
-  await db.auditEvent.create({
-    data: {
-      actorId: session.user.id,
-      action: "support_application.submitted",
-      target: application.id,
-      metadata: { projectId, projectName: project.name },
-    },
-  });
+    const project = await prisma.project.findUnique({
+      where: { id: projectId },
+      select: {
+        id: true,
+        name: true,
+        ownerId: true,
+        status: true,
+        archivedAt: true,
+        members: {
+          where: { userId: caller.id },
+          select: { userId: true, role: true },
+        },
+      },
+    });
 
-  return NextResponse.json(application);
+    if (!project) {
+      throw new NotFoundError("Project not found.");
+    }
+
+    const isAuthorizedSubmitter =
+      project.ownerId === caller.id ||
+      project.members.some((m) =>
+        SUBMITTER_MEMBER_ROLES.has(m.role.trim().toLowerCase())
+      );
+
+    if (!isAuthorizedSubmitter) {
+      throw new ForbiddenError(
+        "Only the project owner or project maintainers/leads can submit a community support application."
+      );
+    }
+
+    if (project.archivedAt !== null || project.status === "archived") {
+      throw new BadRequestError("Cannot submit a support application for an archived project.");
+    }
+
+    const normalizedSupport = JSON.stringify(Array.from(new Set(requestedSupport)));
+    const now = new Date();
+
+    const { application, isResubmission } = await prisma.$transaction(async (tx) => {
+      const existing = await tx.supportApplication.findUnique({
+        where: { projectId },
+        select: { id: true, status: true },
+      });
+
+      if (existing?.status === "approved") {
+        throw new ConflictError(
+          "This project's community support application has already been approved."
+        );
+      }
+
+      const saved = await tx.supportApplication.upsert({
+        where: { projectId },
+        update: {
+          status: "submitted",
+          problem,
+          targetAudience,
+          requestedSupport: normalizedSupport,
+          risksAndMitigations,
+          nextMilestone,
+          reviewerNotes: null,
+          reviewedBy: null,
+          decisionDate: null,
+          updatedAt: now,
+        },
+        create: {
+          projectId,
+          status: "submitted",
+          problem,
+          targetAudience,
+          requestedSupport: normalizedSupport,
+          risksAndMitigations,
+          nextMilestone,
+        },
+      });
+
+      await tx.auditEvent.create({
+        data: {
+          actorId: caller.id,
+          action: "support_application.submitted",
+          target: saved.id,
+          metadata: {
+            projectId,
+            projectName: project.name,
+            isResubmission: Boolean(existing),
+          },
+        },
+      });
+
+      return { application: saved, isResubmission: Boolean(existing) };
+    });
+
+    return NextResponse.json(serializeSupportApplication(application), {
+      status: isResubmission ? 200 : 201,
+    });
+  } catch (error) {
+    return handleApiError(error);
+  }
 }

@@ -15,6 +15,7 @@ export default async function HomePage() {
     db.project.findMany({
       where: {
         archivedAt: null,
+        status: { not: "archived" },
         visibility: { in: ["college", "public"] },
       },
       include: {
@@ -80,6 +81,16 @@ export default async function HomePage() {
       problems: mappedTasks.filter((t: any) => !t.linkedRole || t.linkedRole.toLowerCase() === role.toLowerCase()),
     }));
 
+    const membersList = Array.isArray(project.members) ? project.members : [];
+    const ownerIncludedInMembers = Boolean(
+      project.owner?.id &&
+        membersList.some((m: any) => m.userId === project.owner.id)
+    );
+    const memberCount = project._count?.members ?? membersList.length;
+    const collaboratorsCount = ownerIncludedInMembers
+      ? memberCount
+      : memberCount + 1;
+
     return {
       id: project.id,
       name: project.name,
@@ -105,7 +116,7 @@ export default async function HomePage() {
         avatarUrl: project.owner.image ?? `https://ui-avatars.com/api/?name=${encodeURIComponent(project.owner.name)}&background=222&color=fff`,
         branchOrMajor: project.owner.branchYear || "I2IT student",
       },
-      collaboratorsCount: (project._count?.members ?? 0) + 1,
+      collaboratorsCount,
       verifiedCommitsCount: 0,
       lastActivity: project.updatedAt.toLocaleDateString(),
       createdAt: project.createdAt.toISOString().slice(0, 10),

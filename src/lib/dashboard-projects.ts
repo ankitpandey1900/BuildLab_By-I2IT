@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { parseList } from "@/lib/project-access";
-import type { Project } from "@/types";
+import type { Project, ProjectReadme } from "@/types";
 
 export const DASHBOARD_PROJECT_BATCH_SIZE = 18;
 export const DASHBOARD_PROJECT_PAGE_SIZE = 9;
@@ -11,6 +11,22 @@ function decodeList(value?: string | null): string[] {
   } catch {
     return [];
   }
+}
+
+function parseProjectReadme(raw?: string | null): ProjectReadme | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === "string" && raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as ProjectReadme;
+      }
+      return { rawMarkdown: raw };
+    } catch {
+      return { rawMarkdown: raw };
+    }
+  }
+  return { rawMarkdown: raw };
 }
 
 export function mapDashboardProject(project: any): Project {
@@ -53,6 +69,20 @@ export function mapDashboardProject(project: any): Project {
     ),
   }));
 
+  const membersList = Array.isArray(project.members) ? project.members : [];
+  const ownerIncludedInMembers = Boolean(
+    project.owner?.id &&
+      membersList.some((m: any) => m.userId === project.owner.id)
+  );
+  const memberCount = project._count?.members ?? membersList.length;
+  const collaboratorsCount = ownerIncludedInMembers
+    ? memberCount
+    : memberCount + 1;
+
+  const isArchived =
+    (project.archivedAt !== null && project.archivedAt !== undefined) ||
+    project.status === "archived";
+
   return {
     id: project.id,
     name: project.name,
@@ -62,7 +92,7 @@ export function mapDashboardProject(project: any): Project {
     track: (project.supportApplication?.status === "approved"
       ? "community_supported"
       : "independent") as Project["track"],
-    maturity: project.maturity as Project["maturity"],
+    maturity: (isArchived ? "archived" : project.maturity) as Project["maturity"],
     visibility: project.visibility as Project["visibility"],
     repoUrl: project.repositoryUrl ?? undefined,
     license: project.license ?? undefined,
@@ -73,11 +103,7 @@ export function mapDashboardProject(project: any): Project {
     tasks: mappedTasks,
     firstIssues: [],
     handoverFlagged: Boolean(project.handoverFlagged),
-    readme: project.readme
-      ? typeof project.readme === "string" && project.readme.startsWith("{")
-        ? JSON.parse(project.readme)
-        : { rawMarkdown: project.readme }
-      : undefined,
+    readme: parseProjectReadme(project.readme),
     supportApplication: project.supportApplication
       ? {
           id: project.supportApplication.id,
@@ -115,7 +141,7 @@ export function mapDashboardProject(project: any): Project {
         `https://ui-avatars.com/api/?name=${encodeURIComponent(project.owner.name)}&background=222&color=fff`,
       branchOrMajor: project.owner.branchYear || "I2IT student",
     },
-    collaboratorsCount: (project._count?.members ?? 0) + 1,
+    collaboratorsCount,
     verifiedCommitsCount: project._count?.verifiedContributions ?? 0,
     lastActivity:
       project.updatedAt instanceof Date
@@ -138,6 +164,39 @@ export function mapDashboardProject(project: any): Project {
   };
 }
 
+const dashboardProjectInclude = {
+  owner: {
+    select: {
+      id: true,
+      name: true,
+      image: true,
+      branchYear: true,
+      emailVerified: true,
+    },
+  },
+  members: {
+    include: { user: { select: { id: true, name: true, image: true } } },
+  },
+  tasks: {
+    orderBy: { createdAt: "desc" as const },
+    select: {
+      id: true,
+      title: true,
+      description: true,
+      difficulty: true,
+      status: true,
+      role: true,
+      suggestedFiles: true,
+      assigneeId: true,
+      assignee: { select: { id: true, name: true, image: true } },
+      mentorId: true,
+      mentor: { select: { id: true, name: true, image: true } },
+    },
+  },
+  supportApplication: true,
+  _count: { select: { members: true, verifiedContributions: true } },
+};
+
 export async function fetchDashboardProjectsBatch(options: {
   take?: number;
   skip?: number;
@@ -151,60 +210,40 @@ export async function fetchDashboardProjectsBatch(options: {
   );
   const safeSkip = Math.max(0, options.skip ?? 0);
 
-  const db = prisma as any;
-  const rows: any[] = await db.project.findMany({
-    where: {
-      archivedAt: null,
-      ...(options.userId
-        ? {
-            OR: [
-              { visibility: { in: ["college", "public"] } },
-              { ownerId: options.userId },
-            ],
-          }
-        : {}),
-      ...(options.maturity ? { maturity: options.maturity } : {}),
-      ...(options.query
-        ? {
+  const visibilityFilter = options.userId
+    ? {
+        OR: [
+          { visibility: { in: ["college", "public"] } },
+          { ownerId: options.userId },
+        ],
+      }
+    : {
+        visibility: { in: ["college", "public"] },
+      };
+
+  const andConditions = [
+    visibilityFilter,
+    ...(options.query
+      ? [
+          {
             OR: [
               { name: { contains: options.query, mode: "insensitive" } },
               { summary: { contains: options.query, mode: "insensitive" } },
             ],
-          }
-        : {}),
+          },
+        ]
+      : []),
+  ];
+
+  const db = prisma as any;
+  const rows: any[] = await db.project.findMany({
+    where: {
+      archivedAt: null,
+      status: { not: "archived" },
+      ...(options.maturity ? { maturity: options.maturity } : {}),
+      AND: andConditions,
     },
-    include: {
-      owner: {
-        select: {
-          id: true,
-          name: true,
-          image: true,
-          branchYear: true,
-          emailVerified: true,
-        },
-      },
-      members: {
-        include: { user: { select: { id: true, name: true, image: true } } },
-      },
-      tasks: {
-        orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          title: true,
-          description: true,
-          difficulty: true,
-          status: true,
-          role: true,
-          suggestedFiles: true,
-          assigneeId: true,
-          assignee: { select: { id: true, name: true, image: true } },
-          mentorId: true,
-          mentor: { select: { id: true, name: true, image: true } },
-        },
-      },
-      supportApplication: true,
-      _count: { select: { members: true, verifiedContributions: true } },
-    },
+    include: dashboardProjectInclude,
     orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
     skip: safeSkip,
     take: safeTake + 1,
@@ -213,4 +252,27 @@ export async function fetchDashboardProjectsBatch(options: {
   const hasMore = rows.length > safeTake;
   const projects = rows.slice(0, safeTake).map(mapDashboardProject);
   return { projects, hasMore };
+}
+
+export async function fetchAuthorizedArchivedProjects(options: {
+  userId: string;
+  userRole?: string | null;
+  take?: number;
+}): Promise<Project[]> {
+  if (!options.userId) return [];
+  const isAdmin = (options.userRole ?? "").trim().toLowerCase() === "admin";
+  const safeTake = Math.min(Math.max(1, options.take ?? 50), 50);
+
+  const db = prisma as any;
+  const rows: any[] = await db.project.findMany({
+    where: {
+      OR: [{ archivedAt: { not: null } }, { status: "archived" }],
+      ...(isAdmin ? {} : { ownerId: options.userId }),
+    },
+    include: dashboardProjectInclude,
+    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+    take: safeTake,
+  });
+
+  return rows.map(mapDashboardProject);
 }
