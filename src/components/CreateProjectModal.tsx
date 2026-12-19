@@ -32,7 +32,8 @@ import {
   Bug,
   Upload,
   RefreshCw,
-  FileCode
+  FileCode,
+  AlertCircle
 } from 'lucide-react';
 import { TechBadge, getTechIcon } from './ui/TechBadge';
 import { Icon } from '@iconify/react';
@@ -41,7 +42,12 @@ import { fetchReadmeFromGithub, readUploadedFileAsText, parseReadmeMarkdown } fr
 
 interface CreateProjectModalProps {
   onClose: () => void;
-  onCreate: (newProject: Omit<Project, 'id' | 'createdAt' | 'lastActivity' | 'verifiedCommitsCount' | 'collaboratorsCount'>) => void;
+  onCreate: (
+    newProject: Omit<
+      Project,
+      'id' | 'createdAt' | 'lastActivity' | 'verifiedCommitsCount' | 'collaboratorsCount'
+    >
+  ) => void | boolean | Promise<void | boolean>;
   currentUser: StudentProfile;
 }
 
@@ -206,6 +212,22 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [repoUrl, setRepoUrl] = useState('');
   const [name, setName] = useState('');
   const [summary, setSummary] = useState('');
+  const [problemStatement, setProblemStatement] = useState('');
+  const [visibility, setVisibility] = useState<'college' | 'public' | 'private'>('college');
+  const [license, setLicense] = useState('MIT');
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    summary?: string;
+    problemStatement?: string;
+    repoUrl?: string;
+  }>({});
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  const repoUrlInputRef = useRef<HTMLInputElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const summaryInputRef = useRef<HTMLInputElement>(null);
+  const problemInputRef = useRef<HTMLTextAreaElement>(null);
   const [currentStack, setCurrentStack] = useState<string[]>([
     'TypeScript', 'React 19', 'Tailwind CSS'
   ]);
@@ -423,9 +445,79 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     ? TECH_STACK_ITEMS
     : TECH_STACK_ITEMS.filter(item => item.category === selectedTechCategory);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const validateForm = (): {
+    name?: string;
+    summary?: string;
+    problemStatement?: string;
+    repoUrl?: string;
+  } => {
+    const errors: {
+      name?: string;
+      summary?: string;
+      problemStatement?: string;
+      repoUrl?: string;
+    } = {};
+
+    const trimmedName = name.trim();
+    if (trimmedName.length < 3) {
+      errors.name = 'Project name must be at least 3 characters.';
+    } else if (trimmedName.length > 120) {
+      errors.name = 'Project name must be 120 characters or fewer.';
+    }
+
+    const trimmedSummary = summary.trim();
+    if (trimmedSummary.length < 20) {
+      errors.summary = 'Project summary must be at least 20 characters.';
+    } else if (trimmedSummary.length > 500) {
+      errors.summary = 'Project summary must be 500 characters or fewer.';
+    }
+
+    const trimmedProblem = problemStatement.trim();
+    if (!trimmedProblem) {
+      errors.problemStatement = 'Problem statement is required.';
+    } else if (trimmedProblem.length > 3000) {
+      errors.problemStatement = 'Problem statement must be 3000 characters or fewer.';
+    }
+
+    if (!isIdeaStage && repoUrl.trim()) {
+      try {
+        const parsedUrl = new URL(repoUrl.trim());
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          errors.repoUrl = 'Repository URL must start with http:// or https://.';
+        }
+      } catch {
+        errors.repoUrl = 'Repository URL must be a valid URL (e.g., https://github.com/org/repo).';
+      }
+    }
+
+    return errors;
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (submitLockRef.current || isSubmitting) return;
+
+    setSubmitError(null);
+    const errors = validateForm();
+    setFieldErrors(errors);
+
+    if (Object.keys(errors).length > 0) {
+      if (errors.repoUrl) {
+        repoUrlInputRef.current?.focus();
+      } else if (errors.name) {
+        nameInputRef.current?.focus();
+      } else if (errors.summary) {
+        summaryInputRef.current?.focus();
+      } else if (errors.problemStatement) {
+        problemInputRef.current?.focus();
+      }
+      return;
+    }
+
+    const trimmedName = name.trim();
+    const trimmedSummary = summary.trim();
+    const trimmedProblem = problemStatement.trim();
+    const trimmedRepoUrl = !isIdeaStage ? repoUrl.trim() : '';
 
     const openRoles: OpenRole[] = [];
     ROLE_CONFIGS.forEach(roleConf => {
@@ -441,51 +533,74 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
     });
 
     const parsedReadme: ProjectReadme | undefined = readmeContent.trim()
-      ? parseReadmeMarkdown(readmeContent, name, readmeSource || 'manual', readmeFileName, readmeFileSize)
+      ? parseReadmeMarkdown(readmeContent, trimmedName, readmeSource || 'manual', readmeFileName, readmeFileSize)
       : undefined;
 
-    onCreate({
-      name: name.trim(),
-      slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-      summary: summary.trim() || 'Campus developer collaboration project.',
-      problemStatement: 'Created to solve campus student workflow and engineering challenges.',
-      track: 'independent',
-      maturity: isIdeaStage ? 'idea' : 'active',
-      repoUrl: isIdeaStage ? undefined : repoUrl.trim() || undefined,
-      license: isIdeaStage ? 'Unspecified (Idea stage)' : 'MIT',
-      skills: currentStack.length > 0 ? currentStack : ['TypeScript', 'React'],
-      currentStack: currentStack.length > 0 ? currentStack : ['TypeScript', 'React 19', 'Tailwind CSS'],
-      openRoles: openRoles.length > 0 ? openRoles : [{ role: 'Collaborator', count: 1, description: 'Open to campus help' }],
-      setupGuide: isIdeaStage ? undefined : `git clone ${repoUrl || 'https://github.com/campus-dev/' + name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}\nnpm install\nnpm run dev`,
-      firstIssues: [],
-      readme: parsedReadme,
-      owner: {
-        id: currentUser.id,
-        name: currentUser.name,
-        username: currentUser.username,
-        collegeVerified: currentUser.collegeVerified,
-        avatarUrl: currentUser.avatarUrl,
-        branchOrMajor: currentUser.bio.split('.')[0] || 'Computer Science'
-      },
-      starsCount: isIdeaStage ? 0 : 1,
-      contributorAvatars: [
-        'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-        'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-        'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150&auto=format&fit=crop&q=80'
-      ]
-    });
+    submitLockRef.current = true;
+    setIsSubmitting(true);
 
-    onClose();
+    try {
+      const createdResult = await Promise.resolve(
+        onCreate({
+          name: trimmedName,
+          slug: trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'project',
+          summary: trimmedSummary,
+          problemStatement: trimmedProblem,
+          track: 'independent',
+          maturity: isIdeaStage ? 'idea' : 'active',
+          visibility,
+          repoUrl: trimmedRepoUrl || undefined,
+          license: isIdeaStage ? 'Unspecified (Idea stage)' : (license.trim() || 'MIT'),
+          skills: currentStack.length > 0 ? currentStack : ['TypeScript', 'React'],
+          currentStack: currentStack.length > 0 ? currentStack : ['TypeScript', 'React 19', 'Tailwind CSS'],
+          openRoles: openRoles.length > 0 ? openRoles : [{ role: 'Collaborator', count: 1, description: 'Open to campus help' }],
+          setupGuide: isIdeaStage ? undefined : `git clone ${trimmedRepoUrl || 'https://github.com/campus-dev/' + trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}\nnpm install\nnpm run dev`,
+          firstIssues: [],
+          readme: parsedReadme,
+          owner: {
+            id: currentUser.id,
+            name: currentUser.name,
+            username: currentUser.username,
+            collegeVerified: currentUser.collegeVerified,
+            avatarUrl: currentUser.avatarUrl,
+            branchOrMajor: currentUser.department || ''
+          },
+          starsCount: 0,
+          contributorAvatars: [currentUser.avatarUrl]
+        })
+      );
+
+      if (createdResult === false) {
+        onClose();
+        return;
+      }
+
+      onClose();
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to publish this project. Please try again.'
+      );
+    } finally {
+      submitLockRef.current = false;
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <div 
       className="c-modal-overlay fixed inset-0 z-[300] flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
-      onClick={onClose}
+      onClick={() => {
+        if (!isSubmitting) onClose();
+      }}
     >
       <div 
         className="c-modal-card w-full max-w-[960px] max-h-[92vh] rounded-2xl flex flex-col overflow-hidden transition-colors"
         onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="create-project-modal-title"
       >
         {/* Modal Header */}
         <div className="c-modal-header px-6 py-4.5 flex items-center justify-between shrink-0">
@@ -494,7 +609,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               <Rocket size={16} />
             </div>
             <div>
-              <h2 className="text-base sm:text-lg font-bold tracking-tight text-[var(--text-pure)]">
+              <h2 id="create-project-modal-title" className="text-base sm:text-lg font-bold tracking-tight text-[var(--text-pure)]">
                 Publish Project
               </h2>
               <p className="text-xs text-[var(--text-secondary)] mt-0.5">
@@ -504,21 +619,35 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           </div>
 
           <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-pure)] hover:bg-[var(--bg-surface-elevated)] transition-colors cursor-pointer"
+            type="button"
+            disabled={isSubmitting}
+            onClick={() => {
+              if (!isSubmitting) onClose();
+            }}
+            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-pure)] hover:bg-[var(--bg-surface-elevated)] transition-colors cursor-pointer disabled:opacity-50"
             title="Close"
+            aria-label="Close modal"
           >
             <X size={18} />
           </button>
         </div>
 
         {/* Modal Body */}
-        <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
+        <form onSubmit={handleSubmit} noValidate className="flex flex-col flex-1 overflow-hidden">
           <div className="c-modal-body p-6 overflow-y-auto flex-1 grid grid-cols-1 md:grid-cols-12 gap-6">
             
             {/* Left Column: Form Inputs */}
             <div className="md:col-span-7 space-y-4">
-              
+              {submitError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs flex items-start gap-2 leading-relaxed"
+                >
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" />
+                  <span>{submitError}</span>
+                </div>
+              )}
+
               {/* Segmented Mode Switcher */}
               <div className="grid grid-cols-2 p-1 rounded-xl c-modal-surface text-xs">
                 <button
@@ -551,7 +680,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               {!isIdeaStage && (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium text-[var(--text-primary)]">
+                    <label htmlFor="create-project-repo-url" className="text-xs font-medium text-[var(--text-primary)]">
                       GitHub Repository URL
                     </label>
                     <span className="text-[11px] text-[var(--text-tertiary)] flex items-center gap-1.5">
@@ -564,51 +693,79 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                       <GithubIcon size={14} />
                     </span>
                     <input
-                      type="text"
-                      className="c-modal-input w-full text-xs pl-10 pr-3.5 py-2.5 rounded-lg transition-all"
+                      ref={repoUrlInputRef}
+                      id="create-project-repo-url"
+                      type="url"
+                      disabled={isSubmitting}
+                      className={`c-modal-input w-full text-xs pl-10 pr-3.5 py-2.5 rounded-lg transition-all ${fieldErrors.repoUrl ? '!border-rose-500/70' : ''}`}
                       placeholder="https://github.com/organization/repository"
                       value={repoUrl}
-                      onChange={(e) => handleRepoUrlChange(e.target.value)}
+                      aria-invalid={fieldErrors.repoUrl ? 'true' : 'false'}
+                      onChange={(e) => {
+                        setFieldErrors(prev => ({ ...prev, repoUrl: undefined }));
+                        setSubmitError(null);
+                        handleRepoUrlChange(e.target.value);
+                      }}
                     />
                   </div>
+                  {fieldErrors.repoUrl && (
+                    <p className="text-[11px] text-rose-400 flex items-center gap-1">
+                      <AlertCircle size={11} className="shrink-0" />
+                      <span>{fieldErrors.repoUrl}</span>
+                    </p>
+                  )}
                 </div>
               )}
 
               {/* Project Name */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-[var(--text-primary)]">
+                  <label htmlFor="create-project-name" className="text-xs font-medium text-[var(--text-primary)]">
                     Project Name <span className="text-red-500 dark:text-red-400">*</span>
                   </label>
-                  {name && (
-                    <span className="text-[10.5px] text-[var(--accent-primary)] font-mono">
-                      slug: /{name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}
-                    </span>
-                  )}
+                  <span className="text-[10.5px] text-[var(--accent-primary)] font-mono">
+                    {name.trim() ? `slug: /${name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'project'}` : 'min 3 chars'}
+                  </span>
                 </div>
                 <div className="relative">
                   <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] pointer-events-none">
                     <FileText size={14} />
                   </span>
                   <input
+                    ref={nameInputRef}
+                    id="create-project-name"
                     type="text"
                     required
-                    className="c-modal-input w-full text-xs pl-10 pr-3.5 py-2.5 rounded-lg transition-all"
+                    minLength={3}
+                    maxLength={120}
+                    disabled={isSubmitting}
+                    className={`c-modal-input w-full text-xs pl-10 pr-3.5 py-2.5 rounded-lg transition-all ${fieldErrors.name ? '!border-rose-500/70' : ''}`}
                     placeholder="e.g. Campus Ride Telemetry, Course Prerequisite DAG"
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    aria-invalid={fieldErrors.name ? 'true' : 'false'}
+                    onChange={(e) => {
+                      setFieldErrors(prev => ({ ...prev, name: undefined }));
+                      setSubmitError(null);
+                      setName(e.target.value);
+                    }}
                   />
                 </div>
+                {fieldErrors.name && (
+                  <p className="text-[11px] text-rose-400 flex items-center gap-1">
+                    <AlertCircle size={11} className="shrink-0" />
+                    <span>{fieldErrors.name}</span>
+                  </p>
+                )}
               </div>
 
               {/* One-Line Headline Summary */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-[var(--text-primary)]">
-                    One-Line Headline Summary
+                  <label htmlFor="create-project-summary" className="text-xs font-medium text-[var(--text-primary)]">
+                    One-Line Headline Summary <span className="text-red-500 dark:text-red-400">*</span>
                   </label>
                   <span className="text-[10.5px] text-[var(--text-tertiary)] font-mono">
-                    {summary.length}/100
+                    {summary.trim().length}/500 (min 20)
                   </span>
                 </div>
                 <div className="relative">
@@ -616,14 +773,103 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
                     <PenLine size={14} />
                   </span>
                   <input
+                    ref={summaryInputRef}
+                    id="create-project-summary"
                     type="text"
-                    maxLength={100}
-                    className="c-modal-input w-full text-xs pl-10 pr-3.5 py-2.5 rounded-lg transition-all"
+                    required
+                    minLength={20}
+                    maxLength={500}
+                    disabled={isSubmitting}
+                    className={`c-modal-input w-full text-xs pl-10 pr-3.5 py-2.5 rounded-lg transition-all ${fieldErrors.summary ? '!border-rose-500/70' : ''}`}
                     placeholder="Sub-second real-time telemetry and arrival prediction for students"
                     value={summary}
-                    onChange={(e) => setSummary(e.target.value)}
+                    aria-invalid={fieldErrors.summary ? 'true' : 'false'}
+                    onChange={(e) => {
+                      setFieldErrors(prev => ({ ...prev, summary: undefined }));
+                      setSubmitError(null);
+                      setSummary(e.target.value);
+                    }}
                   />
                 </div>
+                {fieldErrors.summary && (
+                  <p className="text-[11px] text-rose-400 flex items-center gap-1">
+                    <AlertCircle size={11} className="shrink-0" />
+                    <span>{fieldErrors.summary}</span>
+                  </p>
+                )}
+              </div>
+
+              {/* Editable Problem Statement */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="create-project-problem" className="text-xs font-medium text-[var(--text-primary)]">
+                    Campus Problem Statement <span className="text-red-500 dark:text-red-400">*</span>
+                  </label>
+                  <span className="text-[10.5px] text-[var(--text-tertiary)] font-mono">
+                    {problemStatement.trim().length}/3000
+                  </span>
+                </div>
+                <textarea
+                  ref={problemInputRef}
+                  id="create-project-problem"
+                  rows={3}
+                  required
+                  maxLength={3000}
+                  disabled={isSubmitting}
+                  className={`c-modal-input w-full text-xs px-3.5 py-2.5 rounded-lg transition-all resize-y ${fieldErrors.problemStatement ? '!border-rose-500/70' : ''}`}
+                  placeholder="Describe the concrete engineering or campus problem your repository solves and the scope contributors will work on..."
+                  value={problemStatement}
+                  aria-invalid={fieldErrors.problemStatement ? 'true' : 'false'}
+                  onChange={(e) => {
+                    setFieldErrors(prev => ({ ...prev, problemStatement: undefined }));
+                    setSubmitError(null);
+                    setProblemStatement(e.target.value);
+                  }}
+                />
+                {fieldErrors.problemStatement && (
+                  <p className="text-[11px] text-rose-400 flex items-center gap-1">
+                    <AlertCircle size={11} className="shrink-0" />
+                    <span>{fieldErrors.problemStatement}</span>
+                  </p>
+                )}
+              </div>
+
+              {/* Visibility & License */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="create-project-visibility" className="text-xs font-medium text-[var(--text-primary)] block">
+                    Visibility
+                  </label>
+                  <select
+                    id="create-project-visibility"
+                    disabled={isSubmitting}
+                    value={visibility}
+                    onChange={(e) => setVisibility(e.target.value as 'college' | 'public' | 'private')}
+                    className="c-modal-input w-full text-xs px-3 py-2 rounded-lg"
+                  >
+                    <option value="college">Campus Only (I2IT)</option>
+                    <option value="public">Public</option>
+                    <option value="private">Private Draft</option>
+                  </select>
+                </div>
+
+                {!isIdeaStage && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="create-project-license" className="text-xs font-medium text-[var(--text-primary)] block">
+                      License
+                    </label>
+                    <input
+                      id="create-project-license"
+                      type="text"
+                      maxLength={120}
+                      disabled={isSubmitting}
+                      placeholder="MIT, Apache-2.0, BSD-3-Clause"
+                      value={license}
+                      onChange={(e) => setLicense(e.target.value)}
+                      className="c-modal-input w-full text-xs px-3 py-2 rounded-lg"
+                    />
+                  </div>
+                )}
               </div>
 
               {/* Project Documentation (README.md) Auto-Sync & Upload */}
@@ -1139,29 +1385,44 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
           </div>
 
           {/* Modal Footer */}
-          <div className="c-modal-footer px-6 py-4 flex items-center justify-between shrink-0">
-            <div className="text-xs text-[var(--text-secondary)] flex items-center gap-2">
+          <div className="c-modal-footer px-6 py-4 flex items-center justify-between gap-3 flex-wrap shrink-0">
+            <div className="text-xs text-[var(--text-secondary)] flex items-center gap-2 flex-wrap">
               <User size={14} className="text-[var(--text-tertiary)]" />
-              <span>Maintainer: <strong className="text-[var(--text-primary)] font-medium">@{currentUser.username}</strong></span>
+              <span>
+                Maintainer: <strong className="text-[var(--text-primary)] font-medium">@{currentUser.username}</strong>
+                {currentUser.department ? ` · ${currentUser.department}` : ''}
+              </span>
             </div>
 
             <div className="flex items-center gap-3 ml-auto">
               <button
                 type="button"
-                className="c-modal-surface px-4 py-2 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-pure)] transition-all cursor-pointer shadow-2xs"
-                onClick={onClose}
+                disabled={isSubmitting}
+                className="c-modal-surface px-4 py-2 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-pure)] transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+                onClick={() => {
+                  if (!isSubmitting) onClose();
+                }}
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={!name.trim()}
+                disabled={isSubmitting}
                 className={`btn btn-primary px-4 py-2 rounded-xl font-medium text-xs flex items-center gap-2 transition-all cursor-pointer ${
-                  !name.trim() ? 'opacity-50 cursor-not-allowed' : 'active:scale-95 shadow-sm'
+                  isSubmitting ? 'opacity-60 cursor-not-allowed' : 'active:scale-95 shadow-sm'
                 }`}
               >
-                <Send size={12} className="-rotate-12" />
-                <span>Publish Project</span>
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw size={12} className="animate-spin" />
+                    <span>Publishing...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send size={12} className="-rotate-12" />
+                    <span>Publish Project</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

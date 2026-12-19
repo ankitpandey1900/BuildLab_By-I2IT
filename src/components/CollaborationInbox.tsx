@@ -5,11 +5,13 @@ import { TechBadge } from './ui/TechBadge';
 
 interface CollaborationInboxProps {
   requests: CollaborationRequest[];
+  currentUserId?: string;
   onUpdateStatus: (requestId: string, newStatus: 'accepted' | 'declined' | 'changes_requested') => void;
 }
 
 export const CollaborationInbox: React.FC<CollaborationInboxProps> = ({
   requests,
+  currentUserId,
   onUpdateStatus
 }) => {
   return (
@@ -41,7 +43,7 @@ export const CollaborationInbox: React.FC<CollaborationInboxProps> = ({
           requests.map(req => (
             <div 
               key={req.id}
-              className="bg-[var(--bg-ursface)] border border-[var(--border-subtle)] rounded-xl p-4 sm:p-5 space-y-3 shadow-sm hover:border-[var(--border-hover)] transition-colors"
+              className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl p-4 sm:p-5 space-y-3 shadow-sm hover:border-[var(--border-hover)] transition-colors"
             >
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -101,30 +103,41 @@ export const CollaborationInbox: React.FC<CollaborationInboxProps> = ({
               </div>
 
               {/* Action Buttons */}
-              {req.status === 'pending' && (
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)] flex-wrap">
-                  <button 
-                    className="btn btn-secondary btn-sm text-xs"
-                    onClick={() => onUpdateStatus(req.id, 'changes_requested')}
-                  >
-                    <MessageSquare size={12} />
-                    <span>Ask question</span>
-                  </button>
-                  <button 
-                    className="btn btn-secondary btn-sm text-xs"
-                    onClick={() => onUpdateStatus(req.id, 'declined')}
-                  >
-                    <XCircle size={12} className="text-red-500" />
-                    <span>Decline</span>
-                  </button>
-                  <button 
-                    className="btn btn-primary btn-sm text-xs"
-                    onClick={() => onUpdateStatus(req.id, 'accepted')}
-                  >
-                    <CheckCircle2 size={12} className="text-[var(--accent-primary)]" />
-                    <span>Accept to team</span>
-                  </button>
-                </div>
+              {(req.status === 'pending' || req.status === 'changes_requested') && (
+                currentUserId && req.applicant.id === currentUserId ? (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-tertiary)]">
+                    <span>Your submitted application is awaiting project maintainer review.</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)] flex-wrap">
+                    {req.status === 'pending' && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm text-xs cursor-pointer"
+                        onClick={() => onUpdateStatus(req.id, 'changes_requested')}
+                      >
+                        <MessageSquare size={12} />
+                        <span>Ask question</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm text-xs cursor-pointer"
+                      onClick={() => onUpdateStatus(req.id, 'declined')}
+                    >
+                      <XCircle size={12} className="text-red-500" />
+                      <span>Decline</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm text-xs cursor-pointer"
+                      onClick={() => onUpdateStatus(req.id, 'accepted')}
+                    >
+                      <CheckCircle2 size={12} className="text-[var(--accent-primary)]" />
+                      <span>Accept to team</span>
+                    </button>
+                  </div>
+                )
               )}
             </div>
           ))

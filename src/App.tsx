@@ -12,15 +12,19 @@ import {
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { ProjectList } from './components/ProjectList';
-import { Check } from 'lucide-react';
+import { Check, Archive, RotateCcw, ChevronDown, ChevronRight } from 'lucide-react';
 import { authClient } from './lib/auth-client';
 import { canVerifyStudents } from './lib/permissions';
+
+import type { SavedSupportApplicationResponse } from './components/support/SupportApplicationModal';
+import type { SupportApplicationApiRecord } from './components/SupportReviewerWorkspace';
 
 const ProjectDetail = dynamic(() => import('./components/ProjectDetail').then(m => m.ProjectDetail));
 const CollaborationModal = dynamic(() => import('./components/CollaborationModal').then(m => m.CollaborationModal));
 const CreateProjectModal = dynamic(() => import('./components/CreateProjectModal').then(m => m.CreateProjectModal));
 const CollaborationInbox = dynamic(() => import('./components/CollaborationInbox').then(m => m.CollaborationInbox));
 const SupportReviewerWorkspace = dynamic(() => import('./components/SupportReviewerWorkspace').then(m => m.SupportReviewerWorkspace));
+const SupportApplicationModal = dynamic(() => import('./components/support/SupportApplicationModal').then(m => m.SupportApplicationModal));
 const ProfileView = dynamic(() => import('./components/ProfileView').then(m => m.ProfileView));
 const StudentVerificationModal = dynamic(() => import('./components/StudentVerificationModal').then(m => m.StudentVerificationModal));
 const AdminConsole = dynamic(() => import('./components/AdminConsole').then(m => m.AdminConsole));
@@ -46,6 +50,7 @@ const fallbackUser: StudentProfile = {
 interface AppProps { 
   initialUser?: StudentProfile; 
   initialProjects?: Project[]; 
+  initialArchivedProjects?: Project[];
   initialHasMoreProjects?: boolean;
   initialRequests?: CollaborationRequest[];
   initialNotifications?: NotificationItem[];
@@ -54,11 +59,14 @@ interface AppProps {
 export const App: React.FC<AppProps> = ({ 
   initialUser, 
   initialProjects: persistedProjects, 
+  initialArchivedProjects,
   initialHasMoreProjects = false,
   initialRequests: persistedRequests,
   initialNotifications: persistedNotifications
 }) => {
   const [projects, setProjects] = useState<Project[]>(persistedProjects ?? []);
+  const [archivedProjects, setArchivedProjects] = useState<Project[]>(initialArchivedProjects ?? []);
+  const [showArchivedProjects, setShowArchivedProjects] = useState(false);
   const [hasMoreProjects, setHasMoreProjects] = useState<boolean>(initialHasMoreProjects);
   const [isLoadingMoreProjects, setIsLoadingMoreProjects] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<StudentProfile>(initialUser ?? fallbackUser);
@@ -70,11 +78,15 @@ export const App: React.FC<AppProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
 
-  // Keep selected project in sync with any project mutations (sponsorship application, handover, etc.)
+  // Keep selected project in sync with any project mutations (sponsorship application, handover, archive/restore)
   const activeSelectedProject = useMemo(() => {
     if (!selectedProject) return null;
-    return projects.find(p => p.id === selectedProject.id) || selectedProject;
-  }, [projects, selectedProject]);
+    return (
+      projects.find(p => p.id === selectedProject.id) ||
+      archivedProjects.find(p => p.id === selectedProject.id) ||
+      selectedProject
+    );
+  }, [projects, archivedProjects, selectedProject]);
 
   // Modals
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -84,6 +96,7 @@ export const App: React.FC<AppProps> = ({
   const [isVerificationModalOpen, setIsVerificationModalOpen] = useState(false);
   const [verificationActionReason, setVerificationActionReason] = useState<string>('');
   const [mentorChatProject, setMentorChatProject] = useState<Project | null>(null);
+  const [supportModalProject, setSupportModalProject] = useState<Project | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const isUserVerified = currentUser.verificationStatus === 'VERIFIED' || currentUser.collegeVerified;
@@ -120,24 +133,178 @@ export const App: React.FC<AppProps> = ({
   };
 
   // Create Project handler
-  const handleCreateProject = async (newProjectData: Omit<Project, 'id' | 'createdAt' | 'lastActivity' | 'verifiedCommitsCount' | 'collaboratorsCount'>) => {
-    if (!checkVerificationOrPrompt('verify your college PRN to publish a new repository')) return;
-    const response = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newProjectData.name, summary: newProjectData.summary, status: newProjectData.maturity, visibility: 'college', repositoryUrl: newProjectData.repoUrl }) });
-    if (!response.ok) { const body = await response.json().catch(() => null); showToast(body?.message ?? 'Unable to publish this project.'); return; }
-    const saved = await response.json();
+  const handleCreateProject = async (
+    newProjectData: Omit<
+      Project,
+      'id' | 'createdAt' | 'lastActivity' | 'verifiedCommitsCount' | 'collaboratorsCount'
+    >
+  ): Promise<boolean> => {
+    if (!checkVerificationOrPrompt('verify your college PRN to publish a new repository')) {
+      return false;
+    }
+
+    const validApiStatuses = ['idea', 'prototype', 'active', 'maintenance'] as const;
+    const apiStatus = validApiStatuses.includes(
+      newProjectData.maturity as (typeof validApiStatuses)[number]
+    )
+      ? newProjectData.maturity
+      : 'active';
+
+    const payload = {
+      name: newProjectData.name,
+      summary: newProjectData.summary,
+      problemStatement: newProjectData.problemStatement,
+      status: apiStatus,
+      visibility: newProjectData.visibility || 'college',
+      repositoryUrl: newProjectData.repoUrl || '',
+      skills: newProjectData.skills,
+      teamNeeds: newProjectData.openRoles.map(r => r.role),
+      license: newProjectData.license,
+      readme: newProjectData.readme ? JSON.stringify(newProjectData.readme) : undefined,
+    };
+
+    let response: Response;
+    try {
+      response = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      const networkError = 'Network error publishing project. Please check your connection and try again.';
+      showToast(networkError);
+      throw new Error(networkError);
+    }
+
+    const saved = await response.json().catch(() => null);
+    if (!response.ok || !saved?.id) {
+      const errorMessage = saved?.message ?? 'Unable to publish this project.';
+      showToast(errorMessage);
+      throw new Error(errorMessage);
+    }
+
+    const parseStringList = (raw: unknown, fallback: string[]): string[] => {
+      if (Array.isArray(raw)) {
+        return raw.filter((item): item is string => typeof item === 'string');
+      }
+      if (typeof raw === 'string') {
+        try {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed)
+            ? parsed.filter((item): item is string => typeof item === 'string')
+            : fallback;
+        } catch {
+          return fallback;
+        }
+      }
+      return fallback;
+    };
+
+    const parseSavedReadme = (raw: unknown): ProjectReadme | undefined => {
+      if (!raw || typeof raw !== 'string') return undefined;
+      if (raw.startsWith('{')) {
+        try {
+          return JSON.parse(raw) as ProjectReadme;
+        } catch {
+          return { rawMarkdown: raw };
+        }
+      }
+      return { rawMarkdown: raw };
+    };
+
+    const savedSkills = parseStringList(saved.skills, newProjectData.skills);
+    const savedTeamNeeds = parseStringList(
+      saved.teamNeeds,
+      newProjectData.openRoles.map(r => r.role)
+    );
+    const hydratedOpenRoles = savedTeamNeeds.map((roleName) => {
+      const matched = newProjectData.openRoles.find(
+        r => r.role.toLowerCase() === roleName.toLowerCase()
+      );
+      return (
+        matched ?? {
+          role: roleName,
+          count: 1,
+          description: `Looking for a ${roleName}.`,
+        }
+      );
+    });
+
+    const serverOwner = saved.owner as
+      | {
+          id?: string;
+          name?: string;
+          image?: string | null;
+          branchYear?: string | null;
+          department?: string | null;
+          emailVerified?: boolean;
+        }
+      | undefined;
+
+    const serverMembers = Array.isArray(saved.members)
+      ? (saved.members as Array<{
+          id: string;
+          userId: string;
+          role: string;
+          user?: { id: string; name: string; image?: string | null };
+        }>)
+      : [];
+
+    const hydratedMembers = serverMembers.map(m => ({
+      id: m.id,
+      userId: m.userId,
+      role: m.role,
+      user: m.user
+        ? {
+            id: m.user.id,
+            name: m.user.name,
+            avatarUrl: m.user.image ?? undefined,
+          }
+        : undefined,
+    }));
+
     const newProject: Project = {
       ...newProjectData,
       id: saved.id,
       slug: saved.slug,
-      createdAt: new Date().toISOString().split('T')[0],
-      lastActivity: 'Just now',
-      verifiedCommitsCount: newProjectData.repoUrl ? 1 : 0,
-      collaboratorsCount: 1
+      name: saved.name ?? newProjectData.name,
+      summary: saved.summary ?? newProjectData.summary,
+      problemStatement: saved.problemStatement ?? newProjectData.problemStatement,
+      track: 'independent',
+      maturity: (saved.maturity ?? saved.status ?? newProjectData.maturity) as Project['maturity'],
+      visibility: (saved.visibility ?? newProjectData.visibility ?? 'college') as Project['visibility'],
+      repoUrl: saved.repositoryUrl ?? undefined,
+      license: saved.license ?? undefined,
+      skills: savedSkills,
+      currentStack: savedSkills,
+      openRoles: hydratedOpenRoles,
+      readme: parseSavedReadme(saved.readme) ?? newProjectData.readme,
+      owner: serverOwner?.id
+        ? {
+            id: serverOwner.id,
+            name: serverOwner.name || currentUser.name,
+            username: currentUser.username,
+            collegeVerified: Boolean(serverOwner.emailVerified ?? currentUser.collegeVerified),
+            avatarUrl: serverOwner.image || currentUser.avatarUrl,
+            branchOrMajor: serverOwner.department || '',
+          }
+        : newProjectData.owner,
+      members: hydratedMembers.length > 0 ? hydratedMembers : newProjectData.members,
+      starsCount: 0,
+      verifiedCommitsCount: saved._count?.verifiedContributions ?? 0,
+      collaboratorsCount: hydratedMembers.length > 0 ? hydratedMembers.length : 1,
+      createdAt: saved.createdAt
+        ? String(saved.createdAt).slice(0, 10)
+        : new Date().toISOString().split('T')[0],
+      lastActivity: saved.updatedAt
+        ? new Date(saved.updatedAt).toLocaleDateString()
+        : 'Just now',
     };
 
     setProjects(prev => [newProject, ...prev]);
     showToast(`Published "${newProject.name}" to directory.`);
     setSelectedProject(newProject);
+    return true;
   };
 
   // Submit Collab Pitch / Role Application
@@ -184,6 +351,7 @@ export const App: React.FC<AppProps> = ({
 
   // Update Collab Status
   const handleUpdateCollabStatus = async (requestId: string, newStatus: 'accepted' | 'declined' | 'changes_requested') => {
+    const targetRequest = collabRequests.find(r => r.id === requestId);
     const response = await fetch(`/api/collaboration-requests/${requestId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: newStatus }) });
     if (!response.ok) { const body = await response.json().catch(() => null); showToast(body?.message ?? 'Unable to update this request.'); return; }
     setCollabRequests(prev => prev.map(r => {
@@ -193,7 +361,61 @@ export const App: React.FC<AppProps> = ({
       return r;
     }));
 
-    if (newStatus === 'accepted') {
+    if (newStatus === 'accepted' && targetRequest) {
+      setProjects(prev => prev.map(p => {
+        if (p.id !== targetRequest.projectId) return p;
+
+        const existingMembers = p.members || [];
+        const existingIndex = existingMembers.findIndex(
+          m => m.userId === targetRequest.applicant.id
+        );
+
+        let updatedMembers: NonNullable<Project['members']>;
+        let addedNewMember = false;
+
+        if (existingIndex >= 0) {
+          updatedMembers = existingMembers.map((m, idx) =>
+            idx === existingIndex
+              ? {
+                  ...m,
+                  role: targetRequest.role,
+                  user: m.user ?? {
+                    id: targetRequest.applicant.id,
+                    name: targetRequest.applicant.name,
+                    avatarUrl: targetRequest.applicant.avatarUrl,
+                  },
+                }
+              : m
+          );
+        } else if (targetRequest.applicant.id !== p.owner.id) {
+          addedNewMember = true;
+          updatedMembers = [
+            ...existingMembers,
+            {
+              id: `member-${targetRequest.id}`,
+              userId: targetRequest.applicant.id,
+              role: targetRequest.role,
+              user: {
+                id: targetRequest.applicant.id,
+                name: targetRequest.applicant.name,
+                avatarUrl: targetRequest.applicant.avatarUrl,
+              },
+            },
+          ];
+        } else {
+          return p;
+        }
+
+        return {
+          ...p,
+          members: updatedMembers,
+          collaboratorsCount: addedNewMember
+            ? p.collaboratorsCount + 1
+            : p.collaboratorsCount,
+        };
+      }));
+      showToast('Collaborator accepted to team.');
+    } else if (newStatus === 'accepted') {
       showToast('Collaborator accepted to team.');
     } else if (newStatus === 'declined') {
       showToast('Request declined.');
@@ -203,86 +425,117 @@ export const App: React.FC<AppProps> = ({
   };
 
   // Support Review Decision
-  const handleReviewDecision = async (projectId: string, decision: 'approved' | 'changes_requested' | 'declined', notes: string) => {
-    try {
-      const res = await fetch(`/api/support-applications/${projectId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision, notes, reviewedBy: currentUser.name }),
-      });
-      if (!res.ok) {
-        showToast('Unable to record decision.');
-        return;
-      }
-      setProjects(prev => prev.map(p => {
-        if (p.id === projectId && p.supportApplication) {
-          return {
-            ...p,
-            track: decision === 'approved' ? 'community_supported' : p.track,
-            supportApplication: {
-              ...p.supportApplication,
-              status: decision,
-              reviewerNotes: notes,
-              decisionDate: 'Today',
-              reviewedBy: currentUser.name || 'Review Committee'
-            }
-          };
-        }
-        return p;
-      }));
+  const handleReviewDecision = async (
+    applicationId: string,
+    projectId: string,
+    decision: 'approved' | 'changes_requested' | 'declined',
+    notes?: string
+  ): Promise<SupportApplicationApiRecord> => {
+    const res = await fetch(`/api/support-applications/${applicationId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision,
+        ...(notes && notes.trim().length > 0 ? { notes: notes.trim() } : {}),
+      }),
+    });
 
-      showToast(`Decision recorded: ${decision.replace('_', ' ')}.`);
-    } catch {
-      showToast('Network error saving review decision.');
+    const body = (await res.json().catch(() => null)) as
+      | (SupportApplicationApiRecord & { message?: string })
+      | null;
+
+    if (!res.ok || !body) {
+      const errorMessage = body?.message || 'Unable to record decision.';
+      showToast(errorMessage);
+      throw new Error(errorMessage);
     }
+
+    const formattedDecisionDate = body.decisionDate
+      ? new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(
+          new Date(body.decisionDate)
+        )
+      : undefined;
+
+    setProjects(prev => prev.map(p => {
+      if (p.id === projectId) {
+        const existingApp = p.supportApplication;
+        return {
+          ...p,
+          track: decision === 'approved' ? 'community_supported' : p.track,
+          maturity: decision === 'approved' ? 'active' : p.maturity,
+          supportApplication: {
+            id: body.id,
+            status: body.status,
+            problem: body.problem ?? existingApp?.problem ?? '',
+            targetAudience: body.targetAudience ?? existingApp?.targetAudience ?? '',
+            requestedSupport: Array.isArray(body.requestedSupport)
+              ? body.requestedSupport
+              : existingApp?.requestedSupport ?? [],
+            risksAndMitigations:
+              body.risksAndMitigations ?? existingApp?.risksAndMitigations ?? '',
+            nextMilestone: body.nextMilestone ?? existingApp?.nextMilestone ?? '',
+            submittedAt: existingApp?.submittedAt ?? 'Recent',
+            reviewerNotes: body.reviewerNotes ?? undefined,
+            reviewedBy: body.reviewedBy ?? undefined,
+            decisionDate: formattedDecisionDate,
+          },
+        };
+      }
+      return p;
+    }));
+
+    showToast(`Decision recorded: ${decision.replace('_', ' ')}.`);
+    return body;
   };
 
-  // Apply to Community Support
-  const handleApplySupport = async (project: Project) => {
+  // Open Community Support Application Modal
+  const handleApplySupport = (project: Project) => {
     if (!checkVerificationOrPrompt('verify your college PRN to apply for community support')) return;
-    try {
-      const res = await fetch('/api/support-applications', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectId: project.id,
-          problem: project.problemStatement,
-          targetAudience: 'Campus Engineering Community',
-          requestedSupport: ['College GitHub Org Admission', 'Mentorship', 'Testing Hardware'],
-          risksAndMitigations: 'Regular milestone check-ins with college community leads.',
-          nextMilestone: 'Deploy live prototype on college staging server.',
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => null);
-        showToast(err?.message || 'Unable to submit support application.');
-        return;
-      }
-      const saved = await res.json();
-      setProjects(prev => prev.map(p => {
-        if (p.id === project.id) {
-          return {
-            ...p,
-            supportApplication: {
-              id: saved.id,
-              status: saved.status,
-              problem: saved.problem,
-              targetAudience: saved.targetAudience,
-              requestedSupport: ['College GitHub Org Admission', 'Mentorship', 'Testing Hardware'],
-              risksAndMitigations: saved.risksAndMitigations,
-              nextMilestone: saved.nextMilestone,
-              submittedAt: 'Today'
-            }
-          };
-        }
-        return p;
-      }));
+    setSupportModalProject(project);
+  };
 
-      showToast(`Support application submitted for "${project.name}".`);
-      setCurrentTab('support');
-    } catch {
-      showToast('Network error submitting application.');
-    }
+  const handleSupportApplicationSubmitted = (
+    projectId: string,
+    saved: SavedSupportApplicationResponse,
+    isResubmission: boolean
+  ) => {
+    const submittedDate = saved.updatedAt || saved.createdAt;
+    const formattedSubmittedAt = submittedDate
+      ? new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' }).format(
+          new Date(submittedDate)
+        )
+      : 'Today';
+
+    let projectName = '';
+    setProjects(prev => prev.map(p => {
+      if (p.id === projectId) {
+        projectName = p.name;
+        return {
+          ...p,
+          supportApplication: {
+            id: saved.id,
+            status: saved.status,
+            problem: saved.problem,
+            targetAudience: saved.targetAudience,
+            requestedSupport: saved.requestedSupport,
+            risksAndMitigations: saved.risksAndMitigations,
+            nextMilestone: saved.nextMilestone,
+            submittedAt: formattedSubmittedAt,
+            reviewerNotes: saved.reviewerNotes ?? undefined,
+            reviewedBy: saved.reviewedBy ?? undefined,
+            decisionDate: saved.decisionDate ?? undefined,
+          },
+        };
+      }
+      return p;
+    }));
+
+    setSupportModalProject(null);
+    showToast(
+      isResubmission
+        ? `Updated support application for "${projectName || 'project'}".`
+        : `Support application submitted for "${projectName || 'project'}".`
+    );
   };
 
   // Stalled Handover Request
@@ -413,7 +666,10 @@ export const App: React.FC<AppProps> = ({
         problemStatement: updateData.problemStatement,
         maturity: updateData.maturity,
         visibility: updateData.visibility,
-        repositoryUrl: updateData.repoUrl,
+        repositoryUrl:
+          updateData.repoUrl !== undefined
+            ? updateData.repoUrl.trim() || null
+            : undefined,
         license: updateData.license,
         skills: updateData.skills,
         teamNeeds: updateData.openRoles?.map(r => r.role),
@@ -435,7 +691,10 @@ export const App: React.FC<AppProps> = ({
           problemStatement: updated.problemStatement ?? p.problemStatement,
           maturity: (updated.maturity ?? p.maturity) as Project['maturity'],
           visibility: (updated.visibility ?? p.visibility) as Project['visibility'],
-          repoUrl: updated.repositoryUrl ?? p.repoUrl,
+          repoUrl:
+            'repositoryUrl' in updated
+              ? (updated.repositoryUrl ?? undefined)
+              : p.repoUrl,
           license: updated.license ?? p.license,
           lastActivity: 'Just now',
         };
@@ -447,13 +706,76 @@ export const App: React.FC<AppProps> = ({
 
   const handleArchiveProject = async (projectId: string) => {
     const response = await fetch(`/api/projects/${projectId}`, { method: 'DELETE' });
+    const body = await response.json().catch(() => null);
     if (!response.ok) {
-      showToast('Unable to archive project.');
-      return;
+      const errorMessage = body?.message || 'Unable to archive project.';
+      showToast(errorMessage);
+      throw new Error(errorMessage);
     }
+
+    const sourceProject =
+      projects.find(p => p.id === projectId) ||
+      (selectedProject?.id === projectId ? selectedProject : null);
+
     setProjects(prev => prev.filter(p => p.id !== projectId));
-    setSelectedProject(null);
+
+    if (sourceProject) {
+      const archivedEntry: Project = {
+        ...sourceProject,
+        maturity: 'archived',
+        lastActivity: 'Just now',
+      };
+      setArchivedProjects(prev => [
+        archivedEntry,
+        ...prev.filter(p => p.id !== projectId),
+      ]);
+      setSelectedProject(archivedEntry);
+    }
+
     showToast('Project archived.');
+  };
+
+  const handleRestoreProject = async (projectId: string) => {
+    const response = await fetch(`/api/projects/${projectId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ restore: true }),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      const errorMessage = body?.message || 'Unable to restore project.';
+      showToast(errorMessage);
+      throw new Error(errorMessage);
+    }
+
+    const sourceProject =
+      archivedProjects.find(p => p.id === projectId) ||
+      (selectedProject?.id === projectId ? selectedProject : null);
+
+    setArchivedProjects(prev => prev.filter(p => p.id !== projectId));
+
+    const restoredMaturity = (
+      body?.maturity && body.maturity !== 'archived'
+        ? body.maturity
+        : body?.status && body.status !== 'archived'
+        ? body.status
+        : 'active'
+    ) as Project['maturity'];
+
+    if (sourceProject) {
+      const restoredEntry: Project = {
+        ...sourceProject,
+        maturity: restoredMaturity,
+        lastActivity: 'Just now',
+      };
+      setProjects(prev => [
+        restoredEntry,
+        ...prev.filter(p => p.id !== projectId),
+      ]);
+      setSelectedProject(restoredEntry);
+    }
+
+    showToast('Project restored to directory.');
   };
 
   const handleCreateTask = async (projectId: string, task: { title: string; description: string; difficulty: 'beginner' | 'intermediate' | 'advanced'; role?: string; suggestedFiles?: string[]; mentorId?: string }) => {
@@ -577,15 +899,29 @@ export const App: React.FC<AppProps> = ({
       }
       setProjects(prev => prev.map(p => {
         if (p.id === projectId) {
-          const assigneeMember = p.members?.find(m => m.userId === assigneeId);
-          const assigneeUser = assigneeMember?.user || (p.owner.id === assigneeId ? { id: p.owner.id, name: p.owner.name, avatarUrl: p.owner.avatarUrl } : undefined);
+          const resolvedAssigneeId =
+            typeof data?.assigneeId === 'string' && data.assigneeId
+              ? data.assigneeId
+              : assigneeId;
+          const assigneeMember = p.members?.find(m => m.userId === resolvedAssigneeId);
+          const assigneeUser =
+            assigneeMember?.user ||
+            (p.owner.id === resolvedAssigneeId
+              ? { id: p.owner.id, name: p.owner.name, avatarUrl: p.owner.avatarUrl }
+              : undefined);
           const updateTask = (t: ProjectIssue): ProjectIssue =>
             t.id === taskId
               ? {
                   ...t,
-                  status: 'in_progress',
-                  assigneeId,
-                  assignee: assigneeUser ? { id: assigneeId, name: assigneeUser.name || 'Member', avatarUrl: assigneeUser.avatarUrl } : t.assignee,
+                  status: (data?.status as ProjectIssue['status']) || 'in_progress',
+                  assigneeId: resolvedAssigneeId,
+                  assignee: assigneeUser
+                    ? {
+                        id: resolvedAssigneeId,
+                        name: assigneeUser.name || 'Member',
+                        avatarUrl: assigneeUser.avatarUrl,
+                      }
+                    : undefined,
                 }
               : t;
           const updatedTasks = (p.tasks || []).map(updateTask);
@@ -685,6 +1021,7 @@ export const App: React.FC<AppProps> = ({
               onUpdateReadme={handleUpdateReadme}
               onUpdateProject={handleUpdateProject}
               onArchiveProject={handleArchiveProject}
+              onRestoreProject={handleRestoreProject}
               onCreateTask={handleCreateTask}
               onUpdateTaskStatus={handleUpdateTaskStatus}
               onUpdateTaskMentor={handleUpdateTaskMentor}
@@ -715,6 +1052,77 @@ export const App: React.FC<AppProps> = ({
                 isLoadingMore={isLoadingMoreProjects}
                 onLoadMoreFromServer={handleLoadMoreProjects}
               />
+
+              {archivedProjects.length > 0 && (
+                <section className="max-w-7xl mx-auto mt-8 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-5 shadow-sm space-y-4">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-zinc-500/10 border border-zinc-500/25 text-zinc-400 flex items-center justify-center shrink-0">
+                        <Archive size={15} />
+                      </div>
+                      <div>
+                        <h2 className="text-sm font-bold text-[var(--text-pure)]">
+                          Archived Projects ({archivedProjects.length})
+                        </h2>
+                        <p className="text-xs text-[var(--text-secondary)]">
+                          Hidden from the campus directory. Owners and admins can inspect or restore them.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowArchivedProjects(prev => !prev)}
+                      className="btn btn-secondary btn-sm text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span>{showArchivedProjects ? 'Hide Archived' : 'View Archived'}</span>
+                      <ChevronDown
+                        size={13}
+                        className={`transition-transform ${showArchivedProjects ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                  </div>
+
+                  {showArchivedProjects && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-subtle)]">
+                      {archivedProjects.map(archived => (
+                        <div
+                          key={archived.id}
+                          className="p-4 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] flex flex-col justify-between gap-3"
+                        >
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <h3 className="text-sm font-semibold text-[var(--text-pure)] truncate">
+                                {archived.name}
+                              </h3>
+                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-zinc-500/10 border border-zinc-500/25 text-zinc-400 shrink-0">
+                                Archived
+                              </span>
+                            </div>
+                            <p className="text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
+                              {archived.summary}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]/70">
+                            <span className="text-[11px] font-mono text-[var(--text-tertiary)] truncate">
+                              @{archived.owner.username}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedProject(archived)}
+                              className="btn btn-secondary btn-sm text-xs flex items-center gap-1 cursor-pointer"
+                            >
+                              <RotateCcw size={12} />
+                              <span>Inspect / Restore</span>
+                              <ChevronRight size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
             </>
           )
         )}
@@ -723,6 +1131,7 @@ export const App: React.FC<AppProps> = ({
         {currentTab === 'collab' && (
           <CollaborationInbox
             requests={collabRequests}
+            currentUserId={currentUser.id}
             onUpdateStatus={handleUpdateCollabStatus}
           />
         )}
@@ -731,8 +1140,9 @@ export const App: React.FC<AppProps> = ({
         {currentTab === 'support' && (
           <SupportReviewerWorkspace
             projects={projects}
-            currentUsername={currentUser.name}
+            currentUsername={currentUser.username || currentUser.name}
             currentUserId={currentUser.id}
+            currentUserRole={currentUser.role ?? 'student'}
             onApplySupport={handleApplySupport}
             onReviewDecision={handleReviewDecision}
             onSelectProject={(p) => {
@@ -878,6 +1288,16 @@ export const App: React.FC<AppProps> = ({
             setVerificationActionReason(reason);
             setIsVerificationModalOpen(true);
           }}
+        />
+      )}
+
+      {/* Community Support Application Modal */}
+      {supportModalProject && (
+        <SupportApplicationModal
+          isOpen={Boolean(supportModalProject)}
+          project={supportModalProject}
+          onClose={() => setSupportModalProject(null)}
+          onSubmitted={handleSupportApplicationSubmitted}
         />
       )}
     </div>

@@ -5,6 +5,24 @@ import { prisma } from "@/lib/prisma";
 export const canManageProject = (user: Pick<User, "id" | "role">, project: Pick<Project, "ownerId">) =>
   user.id === project.ownerId || canManagePlatform(user.role);
 
+export const isProjectOwnerOrAdmin = (
+  user: { id: string; role?: string | null },
+  project: Pick<Project, "ownerId">
+): boolean =>
+  user.id === project.ownerId || (user.role ?? "").trim().toLowerCase() === "admin";
+
+/**
+ * Explicit permission helper for project lifecycle archive and restore operations.
+ * Restricted strictly to the project owner or a platform admin (excluding project maintainers/moderators).
+ */
+export const canArchiveOrRestoreProject = (
+  user: { id: string; role?: string | null },
+  project: Pick<Project, "ownerId">
+): boolean => isProjectOwnerOrAdmin(user, project);
+
+export const canArchiveProject = canArchiveOrRestoreProject;
+export const canRestoreProject = canArchiveOrRestoreProject;
+
 export const parseList = (value: string) => {
   try { const result = JSON.parse(value); return Array.isArray(result) ? result : []; } catch { return []; }
 };

@@ -29,7 +29,8 @@ import {
   MessageSquare,
   Clock,
   UserCheck,
-  FolderGit2
+  FolderGit2,
+  RotateCcw
 } from 'lucide-react';
 import { TechBadge } from './ui/TechBadge';
 import { MarkdownRenderer } from './ui/MarkdownRenderer';
@@ -48,6 +49,7 @@ interface ProjectDetailProps {
   onUpdateReadme?: (project: Project, updatedReadme: ProjectReadme) => void;
   onUpdateProject?: (projectId: string, updateData: Partial<Project>) => Promise<void>;
   onArchiveProject?: (projectId: string) => Promise<void>;
+  onRestoreProject?: (projectId: string) => Promise<void>;
   onCreateTask?: (projectId: string, task: { title: string; description: string; difficulty: 'beginner' | 'intermediate' | 'advanced'; role?: string; suggestedFiles?: string[]; mentorId?: string }) => Promise<void>;
   onUpdateTaskStatus?: (projectId: string, taskId: string, newStatus: 'open' | 'in_progress' | 'resolved') => Promise<void>;
   onUpdateTaskMentor?: (projectId: string, taskId: string, mentorId: string) => Promise<void>;
@@ -67,15 +69,20 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
   onUpdateReadme,
   onUpdateProject,
   onArchiveProject,
+  onRestoreProject,
   onCreateTask,
   onUpdateTaskStatus,
   onUpdateTaskMentor,
   onAssignTask,
   onOpenMentorChat
 }) => {
-  const isOwner = currentUser?.id === project.owner.id || currentUser?.username === project.owner.username;
+  const isOwner = Boolean(currentUser?.id && currentUser.id === project.owner.id);
+  const isAdmin = (currentUser?.role ?? '').trim().toLowerCase() === 'admin';
+  const canArchiveOrRestore = isOwner || isAdmin;
+  const isArchived = project.maturity === 'archived';
   const isMember = Boolean(project.members?.some(m => m.userId === currentUser?.id));
   const isMaintainer = isOwner || Boolean(project.members?.some(m => m.userId === currentUser?.id && m.role?.trim().toLowerCase() === 'maintainer'));
+  const canSubmitSupport = isOwner || Boolean(project.members?.some(m => m.userId === currentUser?.id && ['maintainer', 'lead'].includes(m.role?.trim().toLowerCase() || '')));
 
   const maintainerMembers = (project.members || []).filter(
     (m) => m.role?.trim().toLowerCase() === 'maintainer' && m.userId !== project.owner.id
@@ -92,6 +99,11 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
   // Modals state
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isArchiveOpen, setIsArchiveOpen] = useState(false);
+  const [isArchiving, setIsArchiving] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [isRestoreOpen, setIsRestoreOpen] = useState(false);
+  const [isRestoring, setIsRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [isAddTaskOpen, setIsAddTaskOpen] = useState(false);
   const [isHandoverOpen, setIsHandoverOpen] = useState(false);
   const [selectedNewOwnerId, setSelectedNewOwnerId] = useState('');
@@ -253,7 +265,7 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
     collabRole?: string
   ) => (
     <div className="flex items-end gap-2 shrink-0 self-start sm:self-auto flex-wrap">
-      {isMaintainer ? (
+      {isMaintainer && !isArchived ? (
         <>
           <label className="flex flex-col gap-0.5 text-[10px] font-medium text-[var(--text-tertiary)]">
             <span>Assignee</span>
@@ -359,11 +371,15 @@ export const ProjectDetail: React.FC<ProjectDetailProps> = ({
             <span className="text-[10.5px] px-2 py-0.5 rounded font-mono font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/25">
               Resolved
             </span>
+          ) : isArchived ? (
+            <span className="text-[10.5px] px-2 py-0.5 rounded font-mono font-medium bg-zinc-500/10 text-zinc-400 border border-zinc-500/25">
+              Archived
+            </span>
           ) : (
             <button
               type="button"
               className="btn btn-primary btn-sm text-[11px] px-2.5 py-1 flex items-center gap-1 cursor-pointer"
-              onClick={() => onRequestCollab(project, collabRole, task.title)}
+              onClick={() => onRequestCollab(project, collabRole ?? task.linkedRole, task.title)}
             >
               <span>Claim Task</span>
             </button>
@@ -547,6 +563,44 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
         </button>
       </div>
 
+      {/* Archived Project Banner */}
+      {isArchived && (
+        <div
+          role="status"
+          className="bg-zinc-500/10 border border-zinc-500/30 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[var(--text-secondary)] shadow-sm"
+        >
+          <div className="flex items-start gap-3">
+            <Archive size={18} className="text-zinc-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <strong className="font-semibold text-[var(--text-pure)] block text-sm">
+                  This project is archived
+                </strong>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-zinc-500/20 text-zinc-300 border border-zinc-500/30">
+                  Read-only
+                </span>
+              </div>
+              <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                Archived projects are hidden from the public campus directory. Editing, task updates, new role applications, chat, and support actions are disabled until restored.
+              </p>
+            </div>
+          </div>
+          {canArchiveOrRestore && onRestoreProject && (
+            <button
+              type="button"
+              onClick={() => {
+                setRestoreError(null);
+                setIsRestoreOpen(true);
+              }}
+              className="btn btn-primary btn-sm text-xs flex items-center gap-1.5 shrink-0 self-start sm:self-center cursor-pointer"
+            >
+              <RotateCcw size={13} />
+              <span>Restore Project</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Project Handover Status Notice (Backend does not persist nominated successor ID) */}
       {(project.handoverFlagged || localHandoverFlagged) && (
         <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-200 shadow-sm">
@@ -662,7 +716,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
               </a>
             )}
 
-            {isOwner && (
+            {isOwner && !isArchived && (
               <button
                 type="button"
                 className="btn btn-secondary text-xs flex items-center gap-1.5 cursor-pointer text-indigo-400 hover:text-indigo-300"
@@ -674,30 +728,49 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
               </button>
             )}
 
-            {isMaintainer && (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-secondary text-xs flex items-center gap-1.5 cursor-pointer"
-                  onClick={() => setIsEditOpen(true)}
-                  title="Edit project details"
-                >
-                  <Edit3 size={13} />
-                  <span>Edit</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost text-xs text-rose-500 hover:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1.5 cursor-pointer"
-                  onClick={() => setIsArchiveOpen(true)}
-                  title="Archive project"
-                >
-                  <Archive size={13} />
-                  <span>Archive</span>
-                </button>
-              </>
+            {isMaintainer && !isArchived && (
+              <button
+                type="button"
+                className="btn btn-secondary text-xs flex items-center gap-1.5 cursor-pointer"
+                onClick={() => setIsEditOpen(true)}
+                title="Edit project details"
+              >
+                <Edit3 size={13} />
+                <span>Edit</span>
+              </button>
             )}
 
-            {!isOwner && (
+            {canArchiveOrRestore && !isArchived && (
+              <button
+                type="button"
+                className="btn btn-ghost text-xs text-rose-500 hover:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1.5 cursor-pointer"
+                onClick={() => {
+                  setArchiveError(null);
+                  setIsArchiveOpen(true);
+                }}
+                title="Archive project (owner or admin only)"
+              >
+                <Archive size={13} />
+                <span>Archive</span>
+              </button>
+            )}
+
+            {canArchiveOrRestore && isArchived && onRestoreProject && (
+              <button
+                type="button"
+                className="btn btn-primary text-xs flex items-center gap-1.5 cursor-pointer"
+                onClick={() => {
+                  setRestoreError(null);
+                  setIsRestoreOpen(true);
+                }}
+                title="Restore archived project (owner or admin only)"
+              >
+                <RotateCcw size={13} />
+                <span>Restore</span>
+              </button>
+            )}
+
+            {!isOwner && !isArchived && (
               <>
                 <button
                   type="button"
@@ -790,7 +863,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                   </p>
                 </div>
                 <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
-                  {isMaintainer && (
+                  {isMaintainer && !isArchived && (
                     <button
                       type="button"
                       className="btn btn-primary btn-sm text-[11px] flex items-center gap-1 cursor-pointer"
@@ -800,7 +873,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                       <span>Add Task</span>
                     </button>
                   )}
-                  {!isOwner && !isMember && (
+                  {!isOwner && !isMember && !isArchived && (
                     <button
                       className="btn btn-secondary btn-sm text-[11px] cursor-pointer"
                       onClick={() => onRequestCollab(project)}
@@ -856,23 +929,25 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                         </p>
                       </div>
                       <div className="pt-2 flex items-center justify-center gap-2.5 flex-wrap">
-                        {isMaintainer ? (
-                          <button
-                            type="button"
-                            onClick={() => setIsAddTaskOpen(true)}
-                            className="btn btn-primary btn-sm text-xs flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Plus size={13} />
-                            <span>Add First Task</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => onRequestCollab(project)}
-                            className="btn btn-secondary btn-sm text-xs flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <span>Pitch a Custom Contribution</span>
-                          </button>
+                        {!isArchived && (
+                          isMaintainer ? (
+                            <button
+                              type="button"
+                              onClick={() => setIsAddTaskOpen(true)}
+                              className="btn btn-primary btn-sm text-xs flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Plus size={13} />
+                              <span>Add First Task</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onRequestCollab(project)}
+                              className="btn btn-secondary btn-sm text-xs flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <span>Pitch a Custom Contribution</span>
+                            </button>
+                          )
                         )}
                         {project.repoUrl && (
                           <a
@@ -898,9 +973,9 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                         <button
                           type="button"
                           className="text-xs text-[var(--accent-primary)] hover:underline font-medium cursor-pointer"
-                          onClick={() => onRequestCollab(project)}
+                          onClick={() => { if (!isArchived) onRequestCollab(project); }}
                         >
-                          Pitch a custom role →
+                          {isArchived ? 'Directory collaboration paused' : 'Pitch a custom role →'}
                         </button>
                       </div>
                     )}
@@ -949,6 +1024,10 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                                 : existingRoleApp.status === 'declined'
                                 ? 'Application Declined'
                                 : 'Applied (Pending)'}
+                            </span>
+                          ) : isArchived ? (
+                            <span className="text-[11px] font-mono text-zinc-400 bg-zinc-500/10 px-2.5 py-1 rounded border border-zinc-500/25">
+                              Archived
                             </span>
                           ) : (
                             <button
@@ -1255,7 +1334,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                   )}
 
                   {/* Sync from GitHub Button */}
-                  {project.repoUrl && (
+                  {project.repoUrl && !isArchived && (
                     <button
                       type="button"
                       disabled={isSyncingReadme}
@@ -1269,15 +1348,17 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                   )}
 
                   {/* Upload README File Button */}
-                  <button
-                    type="button"
-                    onClick={() => readmeFileInputRef.current?.click()}
-                    className="btn btn-secondary btn-sm text-[11px] flex items-center gap-1.5 cursor-pointer"
-                    title="Upload local README.md file"
-                  >
-                    <Upload size={11} />
-                    <span>Upload README</span>
-                  </button>
+                  {!isArchived && (
+                    <button
+                      type="button"
+                      onClick={() => readmeFileInputRef.current?.click()}
+                      className="btn btn-secondary btn-sm text-[11px] flex items-center gap-1.5 cursor-pointer"
+                      title="Upload local README.md file"
+                    >
+                      <Upload size={11} />
+                      <span>Upload README</span>
+                    </button>
+                  )}
 
                   <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-md p-0.5 flex items-center text-xs">
                     <button
@@ -1420,7 +1501,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
             <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl p-5 sm:p-6 shadow-sm">
               {project.supportApplication ? (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between pb-3 border-b border-[var(--border-subtle)]">
+                  <div className="flex items-start sm:items-center justify-between pb-3 border-b border-[var(--border-subtle)] gap-3 flex-wrap">
                     <div>
                       <h2 className="font-semibold text-sm text-[var(--text-pure)]">
                         Campus Sponsorship Application
@@ -1429,21 +1510,64 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                         Submitted {project.supportApplication.submittedAt}
                       </span>
                     </div>
-                    <span className="badge-tag curated capitalize">
-                      {project.supportApplication.status.replace('_', ' ')}
-                    </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`text-[11px] font-mono px-2.5 py-0.5 rounded-full capitalize font-medium ${
+                        project.supportApplication.status === 'approved'
+                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/25'
+                          : project.supportApplication.status === 'declined'
+                          ? 'bg-rose-500/10 text-rose-400 border border-rose-500/25'
+                          : project.supportApplication.status === 'changes_requested'
+                          ? 'bg-amber-500/10 text-amber-300 border border-amber-500/30'
+                          : 'bg-blue-500/10 text-blue-400 border border-blue-500/25'
+                      }`}>
+                        {project.supportApplication.status.replace('_', ' ')}
+                      </span>
+                      {canSubmitSupport &&
+                        !isArchived &&
+                        ['changes_requested', 'declined', 'deferred', 'withdrawn'].includes(project.supportApplication.status) && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm text-xs cursor-pointer"
+                            onClick={() => onApplySupport(project)}
+                          >
+                            Update &amp; Resubmit
+                          </button>
+                        )}
+                    </div>
                   </div>
+
+                  {project.supportApplication.problem && (
+                    <div className="text-xs">
+                      <span className="text-[var(--text-tertiary)] block mb-1">Problem Statement:</span>
+                      <p className="text-[var(--text-primary)] leading-relaxed break-words">
+                        {project.supportApplication.problem}
+                      </p>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                     <div>
                       <span className="text-[var(--text-tertiary)] block mb-1">Target Community:</span>
-                      <span className="text-[var(--text-primary)] font-medium">{project.supportApplication.targetAudience}</span>
+                      <span className="text-[var(--text-primary)] font-medium break-words">
+                        {project.supportApplication.targetAudience}
+                      </span>
                     </div>
                     <div>
                       <span className="text-[var(--text-tertiary)] block mb-1">Next Milestone:</span>
-                      <span className="text-[var(--text-primary)] font-medium">{project.supportApplication.nextMilestone}</span>
+                      <span className="text-[var(--text-primary)] font-medium break-words">
+                        {project.supportApplication.nextMilestone}
+                      </span>
                     </div>
                   </div>
+
+                  {project.supportApplication.risksAndMitigations && (
+                    <div className="text-xs">
+                      <span className="text-[var(--text-tertiary)] block mb-1">Risks &amp; Mitigations:</span>
+                      <p className="text-[var(--text-secondary)] leading-relaxed break-words">
+                        {project.supportApplication.risksAndMitigations}
+                      </p>
+                    </div>
+                  )}
 
                   <div>
                     <span className="text-xs text-[var(--text-tertiary)] block mb-1.5">Requested Resources:</span>
@@ -1456,14 +1580,21 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                     </div>
                   </div>
 
-                  {project.supportApplication.reviewerNotes && (
-                    <div className="p-3 rounded-lg bg-[var(--code-bg)] border border-[var(--border-subtle)] text-xs">
-                      <div className="text-[10px] uppercase font-mono text-[var(--text-tertiary)] mb-1">
-                        Reviewer Feedback ({project.supportApplication.reviewedBy}):
+                  {(project.supportApplication.reviewerNotes || project.supportApplication.reviewedBy) && (
+                    <div className="p-3 rounded-lg bg-[var(--code-bg)] border border-[var(--border-subtle)] text-xs space-y-1">
+                      <div className="text-[10px] uppercase font-mono text-[var(--text-tertiary)] flex items-center justify-between gap-2 flex-wrap">
+                        <span>
+                          Reviewer Feedback ({project.supportApplication.reviewedBy || 'Review Committee'})
+                        </span>
+                        {project.supportApplication.decisionDate && (
+                          <span>{project.supportApplication.decisionDate}</span>
+                        )}
                       </div>
-                      <div className="text-[var(--text-primary)] leading-relaxed italic">
-                        "{project.supportApplication.reviewerNotes}"
-                      </div>
+                      {project.supportApplication.reviewerNotes && (
+                        <div className="text-[var(--text-primary)] leading-relaxed italic break-words">
+                          "{project.supportApplication.reviewerNotes}"
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1476,12 +1607,23 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                   <p className="text-xs text-[var(--text-secondary)] max-w-md mx-auto mb-4 leading-relaxed">
                     Sponsorship provides official college GitHub organization placement, infrastructure credits, and advisor matching.
                   </p>
-                  <button
-                    className="btn btn-primary text-xs cursor-pointer"
-                    onClick={() => onApplySupport(project)}
-                  >
-                    Submit sponsorship application
-                  </button>
+                  {isArchived ? (
+                    <p className="text-xs text-[var(--text-tertiary)]">
+                      Community Support applications are disabled while this project is archived.
+                    </p>
+                  ) : canSubmitSupport ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary text-xs cursor-pointer"
+                      onClick={() => onApplySupport(project)}
+                    >
+                      Submit sponsorship application
+                    </button>
+                  ) : (
+                    <p className="text-xs text-[var(--text-tertiary)]">
+                      Only project owners, maintainers, or leads can submit a sponsorship application.
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -1632,7 +1774,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                   <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-semibold bg-amber-500/10 text-amber-500 border border-amber-500/25">
                     Owner
                   </span>
-                  {isOwner && (
+                  {isOwner && !isArchived && (
                     <button
                       type="button"
                       onClick={() => setIsHandoverModalOpen(true)}
@@ -1725,7 +1867,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                           </div>
                         </div>
                         <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)] shrink-0">
-                          Contributor
+                          {m.role?.trim() || 'Contributor'}
                         </span>
                       </div>
                     );
@@ -1760,7 +1902,11 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                 </span>
               </div>
             </div>
-            {isOwner ? (
+            {isArchived ? (
+              <div className="text-[10.5px] font-mono text-zinc-400 bg-zinc-500/10 border border-zinc-500/20 rounded px-2.5 py-1.5 text-center mt-1">
+                Handover unavailable while archived
+              </div>
+            ) : isOwner ? (
               <button 
                 type="button"
                 className="btn btn-primary btn-sm w-full text-xs mt-1 cursor-pointer bg-amber-600 hover:bg-amber-500 border-amber-600 text-white font-medium flex items-center justify-center gap-1.5"
@@ -1808,7 +1954,7 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
                     problemStatement: editProblem,
                     maturity: editMaturity as any,
                     visibility: editVisibility as any,
-                    repoUrl: editRepoUrl || undefined,
+                    repoUrl: editRepoUrl.trim(),
                     license: editLicense,
                     skills: editSkills.split(',').map(s => s.trim()).filter(Boolean),
                     openRoles: editRoles.split(',').map(r => r.trim()).filter(Boolean).map(role => ({
@@ -1951,32 +2097,154 @@ ${project.setupGuide || '# Clone repository\ngit clone ' + (project.repoUrl || '
 
       {/* Archive Project Modal */}
       {isArchiveOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isArchiving) setIsArchiveOpen(false);
+          }}
+        >
+          <div
+            className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl max-w-sm w-full p-5 space-y-4 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="archive-project-dialog-title"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center gap-2.5 text-rose-500">
               <Archive size={18} />
-              <h2 className="text-sm font-bold text-[var(--text-pure)]">Archive Project</h2>
+              <h2 id="archive-project-dialog-title" className="text-sm font-bold text-[var(--text-pure)]">
+                Archive Project
+              </h2>
             </div>
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              Are you sure you want to archive <b>{project.name}</b>? It will no longer appear in the campus project directory.
+              Are you sure you want to archive <b>{project.name}</b>? It will no longer appear in the campus project directory, and mutations will be paused until an owner or admin restores it.
             </p>
+            {archiveError && (
+              <div
+                role="alert"
+                className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs flex items-start gap-2"
+              >
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                <span>{archiveError}</span>
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
               <button
                 type="button"
-                className="btn btn-secondary btn-sm cursor-pointer"
+                disabled={isArchiving}
+                className="btn btn-secondary btn-sm cursor-pointer disabled:opacity-50"
                 onClick={() => setIsArchiveOpen(false)}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                className="btn btn-primary btn-sm bg-rose-600 hover:bg-rose-500 text-white border-rose-600 cursor-pointer"
+                disabled={isArchiving}
+                className="btn btn-primary btn-sm bg-rose-600 hover:bg-rose-500 text-white border-rose-600 cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
                 onClick={async () => {
-                  await onArchiveProject?.(project.id);
-                  setIsArchiveOpen(false);
+                  if (isArchiving) return;
+                  setIsArchiving(true);
+                  setArchiveError(null);
+                  try {
+                    await onArchiveProject?.(project.id);
+                    setIsArchiveOpen(false);
+                  } catch (err) {
+                    setArchiveError(
+                      err instanceof Error && err.message
+                        ? err.message
+                        : 'Unable to archive project.'
+                    );
+                  } finally {
+                    setIsArchiving(false);
+                  }
                 }}
               >
-                Confirm Archive
+                {isArchiving ? (
+                  <>
+                    <RefreshCw size={12} className="animate-spin" />
+                    <span>Archiving...</span>
+                  </>
+                ) : (
+                  <span>Confirm Archive</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Restore Project Modal */}
+      {isRestoreOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isRestoring) setIsRestoreOpen(false);
+          }}
+        >
+          <div
+            className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl max-w-sm w-full p-5 space-y-4 shadow-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="restore-project-dialog-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 text-emerald-500">
+              <RotateCcw size={18} />
+              <h2 id="restore-project-dialog-title" className="text-sm font-bold text-[var(--text-pure)]">
+                Restore Project
+              </h2>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              Restore <b>{project.name}</b> to the active campus directory? Existing tasks, team members, and repository workflows will become editable again.
+            </p>
+            {restoreError && (
+              <div
+                role="alert"
+                className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs flex items-start gap-2"
+              >
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                <span>{restoreError}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                disabled={isRestoring}
+                className="btn btn-secondary btn-sm cursor-pointer disabled:opacity-50"
+                onClick={() => setIsRestoreOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRestoring}
+                className="btn btn-primary btn-sm cursor-pointer flex items-center gap-1.5 disabled:opacity-60"
+                onClick={async () => {
+                  if (isRestoring) return;
+                  setIsRestoring(true);
+                  setRestoreError(null);
+                  try {
+                    await onRestoreProject?.(project.id);
+                    setIsRestoreOpen(false);
+                  } catch (err) {
+                    setRestoreError(
+                      err instanceof Error && err.message
+                        ? err.message
+                        : 'Unable to restore project.'
+                    );
+                  } finally {
+                    setIsRestoring(false);
+                  }
+                }}
+              >
+                {isRestoring ? (
+                  <>
+                    <RefreshCw size={12} className="animate-spin" />
+                    <span>Restoring...</span>
+                  </>
+                ) : (
+                  <span>Confirm Restore</span>
+                )}
               </button>
             </div>
           </div>

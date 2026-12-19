@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Project } from '../types';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Project, SupportAppStatus } from '../types';
 import {
   CheckCircle2,
   XCircle,
@@ -23,21 +23,63 @@ import {
   Globe,
   GitPullRequest,
   Code2,
-  BookOpen
+  BookOpen,
+  RefreshCw,
 } from 'lucide-react';
 import { TechBadge } from './ui/TechBadge';
+import { canReviewSupport } from '../lib/permissions';
+
+const MIN_NEGATIVE_DECISION_NOTES_LENGTH = 10;
+const SUBMITTED_OR_REVIEWABLE_STATUSES: SupportAppStatus[] = ['submitted', 'under_review'];
+const RESUBMITTABLE_STATUSES: SupportAppStatus[] = [
+  'changes_requested',
+  'declined',
+  'deferred',
+  'withdrawn',
+];
+
+export interface SupportApplicationApiRecord {
+  id: string;
+  projectId: string;
+  status: SupportAppStatus;
+  problem: string;
+  targetAudience: string;
+  requestedSupport: string[];
+  risksAndMitigations: string;
+  nextMilestone: string;
+  reviewerNotes?: string | null;
+  reviewedBy?: string | null;
+  decisionDate?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  project?: {
+    id: string;
+    name: string;
+    slug: string;
+    ownerId: string;
+    repositoryUrl?: string | null;
+  };
+}
 
 interface SupportReviewerWorkspaceProps {
   projects: Project[];
   currentUsername: string;
   currentUserId?: string;
+  currentUserRole?: string;
   onApplySupport: (project: Project) => void;
-  onReviewDecision: (projectId: string, decision: 'approved' | 'changes_requested' | 'declined', notes: string) => void;
+  onReviewDecision: (
+    applicationId: string,
+    projectId: string,
+    decision: 'approved' | 'changes_requested' | 'declined',
+    notes?: string
+  ) => Promise<SupportApplicationApiRecord>;
   onSelectProject?: (project: Project) => void;
   onOpenCreateProject?: () => void;
 }
 
-export const formatReviewerIdentity = (reviewedBy?: string | null): { label: string; display: string } => {
+export const formatReviewerIdentity = (
+  reviewedBy?: string | null
+): { label: string; display: string } => {
   if (!reviewedBy) {
     return { label: 'Reviewer', display: 'Review Committee' };
   }
@@ -55,41 +97,373 @@ export const formatReviewerIdentity = (reviewedBy?: string | null): { label: str
   return { label: 'Reviewer Name', display: trimmed };
 };
 
+export function getSupportStatusMeta(status?: SupportAppStatus | 'independent'): {
+  label: string;
+  pillClass: string;
+} {
+  switch (status) {
+    case 'approved':
+      return {
+        label: 'Approved',
+        pillClass: 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/25',
+      };
+    case 'submitted':
+      return {
+        label: 'Submitted',
+        pillClass: 'bg-amber-500/10 text-amber-400 border border-amber-500/25',
+      };
+    case 'under_review':
+      return {
+        label: 'Under Review',
+        pillClass: 'bg-blue-500/10 text-blue-400 border border-blue-500/25',
+      };
+    case 'changes_requested':
+      return {
+        label: 'Changes Requested',
+        pillClass: 'bg-amber-500/10 text-amber-300 border border-amber-500/30',
+      };
+    case 'declined':
+      return {
+        label: 'Declined',
+        pillClass: 'bg-rose-500/10 text-rose-400 border border-rose-500/25',
+      };
+    case 'deferred':
+      return {
+        label: 'Deferred',
+        pillClass: 'bg-zinc-500/10 text-zinc-300 border border-zinc-500/25',
+      };
+    case 'withdrawn':
+      return {
+        label: 'Withdrawn',
+        pillClass: 'bg-zinc-800 text-zinc-400 border border-zinc-700',
+      };
+    default:
+      return {
+        label: 'Independent',
+        pillClass: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)]',
+      };
+  }
+}
+
+function getFilteredApplications(
+  apps: SupportApplicationApiRecord[],
+  department: 'all' | 'computer' | 'it' | 'entc',
+  status: 'all' | SupportAppStatus
+): SupportApplicationApiRecord[] {
+  if (department !== 'all') return [];
+  if (status === 'all') return apps;
+  return apps.filter((app) => app.status === status);
+}
+
+function formatDisplayDate(value?: string | null, fallback = 'Recorded'): string {
+  if (!value) return fallback;
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return value;
+  return new Date(parsed).toLocaleDateString();
+}
+
 export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> = ({
   projects,
   currentUsername,
   currentUserId,
+  currentUserRole = 'student',
   onApplySupport,
   onReviewDecision,
   onSelectProject,
-  onOpenCreateProject
+  onOpenCreateProject,
 }) => {
+  // Server enforces authorization on PATCH/GET; UI hides reviewer controls for non-reviewers
+  const isAuthorizedReviewer = canReviewSupport(currentUserRole);
   const [activeMode, setActiveMode] = useState<'student' | 'reviewer'>('student');
+  const effectiveMode = isAuthorizedReviewer ? activeMode : 'student';
+
   const [selectedDepartment, setSelectedDepartment] = useState<'all' | 'computer' | 'it' | 'entc'>('all');
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(
-    projects.find(p => p.supportApplication)?.id || projects[0]?.id || ''
-  );
+  const [selectedStatusFilter, setSelectedStatusFilter] = useState<'all' | SupportAppStatus>('all');
+  const [applications, setApplications] = useState<SupportApplicationApiRecord[]>([]);
+  const [isLoadingApplications, setIsLoadingApplications] = useState(false);
+  const [applicationsError, setApplicationsError] = useState<string | null>(null);
+  const [selectedApplicationId, setSelectedApplicationId] = useState<string>('');
+
   const [notes, setNotes] = useState('');
   const [noConflictDeclared, setNoConflictDeclared] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [decisionSuccess, setDecisionSuccess] = useState<string | null>(null);
+  const [submittingDecision, setSubmittingDecision] = useState<
+    'approved' | 'changes_requested' | 'declined' | null
+  >(null);
 
-  // Department-filtered queue for reviewer desk
-  // Note: Department information is not stored in the database schema or returned by the projects API.
-  // When a specific department is selected, an unavailable-data state is presented rather than fabricating matches.
-  const filteredReviewerProjects = selectedDepartment === 'all' ? projects : [];
+  const notesId = useId();
+  const notesHintId = useId();
+  const notesErrorId = useId();
+  const notesTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const filterRef = useRef({
+    department: selectedDepartment,
+    status: selectedStatusFilter,
+  });
+  filterRef.current = {
+    department: selectedDepartment,
+    status: selectedStatusFilter,
+  };
+  const selectedApplicationIdRef = useRef(selectedApplicationId);
+  selectedApplicationIdRef.current = selectedApplicationId;
 
-  const selectedProject = projects.find(p => p.id === selectedProjectId);
-
-  // Filter projects owned by current user
-  const userProjects = projects.filter(
-    p => (currentUserId && p.owner.id === currentUserId) || p.owner.username === currentUsername
-  );
-  const communitySupportedProjects = projects.filter(p => p.track === 'community_supported');
-
-  const handleDecision = (decision: 'approved' | 'changes_requested' | 'declined') => {
-    if (!selectedProject || !noConflictDeclared) return;
-    onReviewDecision(selectedProject.id, decision, notes || 'Review completed per standard criteria.');
+  const resetReviewFormState = useCallback(() => {
+    setDecisionError(null);
+    setDecisionSuccess(null);
     setNotes('');
     setNoConflictDeclared(false);
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthorizedReviewer && activeMode === 'reviewer') {
+      setActiveMode('student');
+    }
+  }, [isAuthorizedReviewer, activeMode]);
+
+  const fetchReviewerApplications = useCallback(async () => {
+    if (!isAuthorizedReviewer) return;
+    setIsLoadingApplications(true);
+    setApplicationsError(null);
+    try {
+      const response = await fetch('/api/support-applications', { cache: 'no-store' });
+      const data = (await response.json().catch(() => null)) as
+        | SupportApplicationApiRecord[]
+        | { message?: string }
+        | null;
+
+      if (!response.ok || !Array.isArray(data)) {
+        const message =
+          data && !Array.isArray(data) && data.message
+            ? data.message
+            : 'Unable to load support applications from the server.';
+        setApplicationsError(message);
+        return;
+      }
+
+      setApplications(data);
+      const nextFiltered = getFilteredApplications(
+        data,
+        filterRef.current.department,
+        filterRef.current.status
+      );
+      const currentId = selectedApplicationIdRef.current;
+      const stillInFiltered =
+        Boolean(currentId) && nextFiltered.some((item) => item.id === currentId);
+
+      if (!stillInFiltered) {
+        const firstPending = nextFiltered.find((item) =>
+          SUBMITTED_OR_REVIEWABLE_STATUSES.includes(item.status)
+        );
+        const nextId = firstPending?.id || nextFiltered[0]?.id || '';
+        if (nextId !== currentId) {
+          setSelectedApplicationId(nextId);
+          resetReviewFormState();
+        }
+      }
+    } catch {
+      setApplicationsError('Network error while loading community support applications.');
+    } finally {
+      setIsLoadingApplications(false);
+    }
+  }, [isAuthorizedReviewer, resetReviewFormState]);
+
+  useEffect(() => {
+    if (effectiveMode === 'reviewer') {
+      void fetchReviewerApplications();
+    }
+  }, [effectiveMode, fetchReviewerApplications]);
+
+  const projectsById = useMemo(() => {
+    const map = new Map<string, Project>();
+    projects.forEach((p) => map.set(p.id, p));
+    return map;
+  }, [projects]);
+
+  // Department filtering remains unavailable because Project.department is not in schema or API responses
+  const filteredReviewerApplications = useMemo(
+    () => getFilteredApplications(applications, selectedDepartment, selectedStatusFilter),
+    [applications, selectedDepartment, selectedStatusFilter]
+  );
+
+  const selectedApplication = useMemo(
+    () =>
+      filteredReviewerApplications.find((app) => app.id === selectedApplicationId) ||
+      null,
+    [filteredReviewerApplications, selectedApplicationId]
+  );
+
+  const selectedLinkedProject = selectedApplication
+    ? projectsById.get(selectedApplication.projectId)
+    : undefined;
+
+  const handleSelectApplication = (nextId: string) => {
+    if (nextId === selectedApplicationId) return;
+    setSelectedApplicationId(nextId);
+    resetReviewFormState();
+  };
+
+  const handleStatusFilterChange = (nextStatus: 'all' | SupportAppStatus) => {
+    setSelectedStatusFilter(nextStatus);
+    const nextFiltered = getFilteredApplications(
+      applications,
+      selectedDepartment,
+      nextStatus
+    );
+    const stillInFiltered = nextFiltered.some((app) => app.id === selectedApplicationId);
+    const nextId = stillInFiltered ? selectedApplicationId : (nextFiltered[0]?.id ?? '');
+    if (nextId !== selectedApplicationId) {
+      setSelectedApplicationId(nextId);
+      resetReviewFormState();
+    }
+  };
+
+  const handleDepartmentChange = (nextDept: 'all' | 'computer' | 'it' | 'entc') => {
+    setSelectedDepartment(nextDept);
+    const nextFiltered = getFilteredApplications(
+      applications,
+      nextDept,
+      selectedStatusFilter
+    );
+    const stillInFiltered = nextFiltered.some((app) => app.id === selectedApplicationId);
+    const nextId = stillInFiltered ? selectedApplicationId : (nextFiltered[0]?.id ?? '');
+    if (nextId !== selectedApplicationId) {
+      setSelectedApplicationId(nextId);
+      resetReviewFormState();
+    }
+  };
+
+  // Filter projects owned or maintained by current user for Student Hub
+  const userProjects = useMemo(
+    () =>
+      projects.filter((p) => {
+        const isOwnerMatch = Boolean(currentUserId && p.owner.id === currentUserId);
+        const isMaintainerOrLead = Boolean(
+          currentUserId &&
+            p.members?.some(
+              (m) =>
+                m.userId === currentUserId &&
+                ['maintainer', 'lead'].includes(m.role?.trim().toLowerCase() || '')
+            )
+        );
+        return Boolean(isOwnerMatch || isMaintainerOrLead);
+      }),
+    [projects, currentUserId, currentUsername]
+  );
+
+  const communitySupportedProjects = useMemo(
+    () => projects.filter((p) => p.track === 'community_supported'),
+    [projects]
+  );
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      all: applications.length,
+      submitted: 0,
+      under_review: 0,
+      changes_requested: 0,
+      approved: 0,
+      declined: 0,
+    };
+    applications.forEach((app) => {
+      counts[app.status] = (counts[app.status] || 0) + 1;
+    });
+    return counts;
+  }, [applications]);
+
+  const selectedHasConflictOfInterest = Boolean(
+    selectedApplication &&
+      currentUserId &&
+      (selectedApplication.project?.ownerId === currentUserId ||
+        selectedLinkedProject?.owner.id === currentUserId ||
+        selectedLinkedProject?.members?.some((m) => m.userId === currentUserId))
+  );
+
+  const isSelectedReviewable = Boolean(
+    selectedApplication &&
+      SUBMITTED_OR_REVIEWABLE_STATUSES.includes(selectedApplication.status)
+  );
+
+  const handleDecision = async (
+    decision: 'approved' | 'changes_requested' | 'declined'
+  ) => {
+    if (!selectedApplication || submittingDecision) return;
+    setDecisionError(null);
+    setDecisionSuccess(null);
+
+    if (!noConflictDeclared) {
+      setDecisionError(
+        'Please confirm the conflict-of-interest declaration before recording a decision.'
+      );
+      return;
+    }
+
+    const trimmedNotes = notes.trim();
+    if (
+      (decision === 'changes_requested' || decision === 'declined') &&
+      trimmedNotes.length < MIN_NEGATIVE_DECISION_NOTES_LENGTH
+    ) {
+      setDecisionError(
+        `Please enter at least ${MIN_NEGATIVE_DECISION_NOTES_LENGTH} characters of reviewer notes when ${
+          decision === 'changes_requested'
+            ? 'requesting changes'
+            : 'declining an application'
+        }.`
+      );
+      notesTextareaRef.current?.focus();
+      return;
+    }
+
+    setSubmittingDecision(decision);
+    try {
+      const updated = await onReviewDecision(
+        selectedApplication.id,
+        selectedApplication.projectId,
+        decision,
+        trimmedNotes || undefined
+      );
+
+      const nextApplications = applications.map((app) =>
+        app.id === selectedApplication.id
+          ? {
+              ...app,
+              status: updated.status,
+              reviewerNotes: updated.reviewerNotes,
+              reviewedBy: updated.reviewedBy,
+              decisionDate: updated.decisionDate,
+              requestedSupport: Array.isArray(updated.requestedSupport)
+                ? updated.requestedSupport
+                : app.requestedSupport,
+            }
+          : app
+      );
+
+      setApplications(nextApplications);
+      const nextFiltered = getFilteredApplications(
+        nextApplications,
+        selectedDepartment,
+        selectedStatusFilter
+      );
+      const stillInFiltered = nextFiltered.some((app) => app.id === selectedApplication.id);
+
+      if (stillInFiltered) {
+        setNotes('');
+        setNoConflictDeclared(false);
+        setDecisionSuccess(
+          `Recorded decision: ${getSupportStatusMeta(updated.status).label}.`
+        );
+      } else {
+        setSelectedApplicationId(nextFiltered[0]?.id ?? '');
+        resetReviewFormState();
+      }
+    } catch (err) {
+      setDecisionError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to record review decision.'
+      );
+    } finally {
+      setSubmittingDecision(null);
+    }
   };
 
   const handleStudentApply = (p: Project) => {
@@ -98,7 +472,6 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
 
   return (
     <div className="max-w-6xl mx-auto space-y-7">
-
       {/* 1. Header & Navigation */}
       <div className="relative overflow-hidden rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 sm:p-7 shadow-sm">
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-5">
@@ -109,55 +482,57 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
             </div>
 
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[var(--text-pure)]">
-              {activeMode === 'student' ? 'Campus Sponsorship & Grants' : 'Community Support Review Desk'}
+              {effectiveMode === 'student'
+                ? 'Campus Sponsorship & Grants'
+                : 'Community Support Review Desk'}
             </h1>
 
             <p className="text-xs sm:text-sm text-[var(--text-secondary)] leading-relaxed">
-              {activeMode === 'student'
+              {effectiveMode === 'student'
                 ? 'Official college backing for student open-source repositories: GitHub Organization transfer, funded cloud deployments, and faculty mentorship.'
                 : 'Assess candidate repositories against the campus governance rubric to grant formal college organization backing and resources.'}
             </p>
           </div>
 
-          {/* Mode Switcher Segmented Control */}
-          <div className="flex items-center p-1 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-xs shrink-0 self-start md:self-center shadow-inner">
-            <button
-              type="button"
-              onClick={() => setActiveMode('student')}
-              className={`px-3.5 py-2 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-2 ${
-                activeMode === 'student'
-                  ? 'bg-blue-600 text-white shadow-md font-semibold'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-pure)]'
-              }`}
-            >
-              <GraduationCap size={15} />
-              <span>Student Hub</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveMode('reviewer')}
-              className={`px-3.5 py-2 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-2 ${
-                activeMode === 'reviewer'
-                  ? 'bg-blue-600 text-white shadow-md font-semibold'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-pure)]'
-              }`}
-            >
-              <ShieldCheck size={14} />
-              <span>Review Desk</span>
-            </button>
-          </div>
+          {/* Mode Switcher Segmented Control: Review Desk only visible to authorized reviewers/moderators/admins */}
+          {isAuthorizedReviewer && (
+            <div className="flex items-center p-1 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-xs shrink-0 self-start md:self-center shadow-inner">
+              <button
+                type="button"
+                onClick={() => setActiveMode('student')}
+                className={`px-3.5 py-2 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-2 ${
+                  effectiveMode === 'student'
+                    ? 'bg-blue-600 text-white shadow-md font-semibold'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-pure)]'
+                }`}
+              >
+                <GraduationCap size={15} />
+                <span>Student Hub</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveMode('reviewer')}
+                className={`px-3.5 py-2 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-2 ${
+                  effectiveMode === 'reviewer'
+                    ? 'bg-blue-600 text-white shadow-md font-semibold'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-pure)]'
+                }`}
+              >
+                <ShieldCheck size={14} />
+                <span>Review Desk</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
       {/* ============================================================== */}
       {/* MODE 1: STUDENT VIEW                                           */}
       {/* ============================================================== */}
-      {activeMode === 'student' && (
+      {effectiveMode === 'student' && (
         <div className="space-y-7">
-
           {/* 2. Asymmetrical Resource & Grants Program Grid */}
           <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
-
             {/* Major Highlight: College Org Admission (3 cols) */}
             <div className="md:col-span-3 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 flex flex-col justify-between shadow-sm space-y-5">
               <div className="space-y-3">
@@ -171,7 +546,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-[var(--text-pure)]">
-                    Official Institutional Namespace & Provenance
+                    Official Institutional Namespace &amp; Provenance
                   </h3>
                   <p className="text-xs text-[var(--text-secondary)] leading-relaxed mt-1.5">
                     Accepted repositories transfer under the official college GitHub organization. Gain verified campus maintainer attributions, institutional credibility for resumes, and official subdomain routing (<span className="text-blue-400 font-mono">project.isquareit.edu.in</span>).
@@ -197,13 +572,13 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
 
             {/* Minor Highlights: Cloud, Hardware & Advisory (2 cols) */}
             <div className="md:col-span-2 space-y-3 flex flex-col justify-between">
-
-              {/* Perk A: Cloud Credits */}
               <div className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1.5 shadow-sm">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Cloud size={16} className="text-emerald-400" />
-                    <h4 className="text-xs font-bold text-[var(--text-pure)]">Cloud & Hosting Grants</h4>
+                    <h4 className="text-xs font-bold text-[var(--text-pure)]">
+                      Cloud &amp; Hosting Grants
+                    </h4>
                   </div>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 font-semibold">
                     $500 Value
@@ -214,12 +589,13 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                 </p>
               </div>
 
-              {/* Perk B: Hardware Lab */}
               <div className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1.5 shadow-sm">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Cpu size={16} className="text-amber-400" />
-                    <h4 className="text-xs font-bold text-[var(--text-pure)]">Robotics & IoT Lab Priority</h4>
+                    <h4 className="text-xs font-bold text-[var(--text-pure)]">
+                      Robotics &amp; IoT Lab Priority
+                    </h4>
                   </div>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-400 font-semibold">
                     Lab Keys
@@ -230,12 +606,13 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                 </p>
               </div>
 
-              {/* Perk C: Advisory */}
               <div className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1.5 shadow-sm">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Users size={16} className="text-purple-400" />
-                    <h4 className="text-xs font-bold text-[var(--text-pure)]">Faculty & Alumni Advisory</h4>
+                    <h4 className="text-xs font-bold text-[var(--text-pure)]">
+                      Faculty &amp; Alumni Advisory
+                    </h4>
                   </div>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-500/10 text-purple-400 font-semibold">
                     Bi-Weekly
@@ -245,9 +622,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                   Code reviews, system architecture consulting, and direct career guidance from computer engineering faculty and alumni.
                 </p>
               </div>
-
             </div>
-
           </div>
 
           {/* 3. Section: Your Repositories & Sponsorship Status */}
@@ -256,7 +631,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
               <div>
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-bold text-[var(--text-pure)]">
-                    Your Repositories & Sponsorship Status
+                    Your Repositories &amp; Sponsorship Status
                   </h2>
                   <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
                     {userProjects.length}
@@ -273,6 +648,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                 </span>
                 {onOpenCreateProject && (
                   <button
+                    type="button"
                     onClick={onOpenCreateProject}
                     className="btn btn-secondary btn-sm text-xs flex items-center gap-1.5 cursor-pointer"
                   >
@@ -285,10 +661,17 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
 
             {userProjects.length > 0 ? (
               <div className="space-y-3">
-                {userProjects.map(p => {
-                  const hasApp = !!p.supportApplication;
-                  const status = p.supportApplication?.status || 'independent';
-                  const isApproved = p.track === 'community_supported' || status === 'approved';
+                {userProjects.map((p) => {
+                  const app = p.supportApplication;
+                  const hasApp = Boolean(app);
+                  const appStatus = app?.status;
+                  const isApproved = p.track === 'community_supported' || appStatus === 'approved';
+                  const canResubmit = Boolean(
+                    appStatus && RESUBMITTABLE_STATUSES.includes(appStatus)
+                  );
+                  const statusMeta = getSupportStatusMeta(
+                    isApproved ? 'approved' : appStatus || 'independent'
+                  );
 
                   return (
                     <div
@@ -307,15 +690,9 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                             </h4>
                           </div>
 
-                          <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-mono font-medium flex items-center gap-1 ${
-                            isApproved
-                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/25'
-                              : hasApp && status === 'submitted'
-                              ? 'bg-amber-500/10 text-amber-400 border border-amber-500/25'
-                              : hasApp && status === 'changes_requested'
-                              ? 'bg-rose-500/10 text-rose-400 border border-rose-500/25'
-                              : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)]'
-                          }`}>
+                          <span
+                            className={`text-[10px] px-2.5 py-0.5 rounded-full font-mono font-medium flex items-center gap-1 ${statusMeta.pillClass}`}
+                          >
                             {isApproved ? (
                               <>
                                 <Check size={11} className="text-emerald-400" />
@@ -324,7 +701,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                             ) : hasApp ? (
                               <>
                                 <Clock size={11} />
-                                <span>Status: {status.replace('_', ' ')}</span>
+                                <span>Status: {statusMeta.label}</span>
                               </>
                             ) : (
                               <span>Independent</span>
@@ -341,7 +718,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                         </p>
 
                         <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                          {p.skills.slice(0, 4).map(sk => (
+                          {p.skills.slice(0, 4).map((sk) => (
                             <TechBadge key={sk} name={sk} />
                           ))}
                           {p.verifiedCommitsCount > 0 && (
@@ -352,27 +729,36 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                           )}
                         </div>
 
-                        {hasApp && (p.supportApplication?.reviewedBy || p.supportApplication?.decisionDate) && (
+                        {app && (app.reviewedBy || app.decisionDate || app.reviewerNotes) && (
                           <div className="text-[11px] text-[var(--text-tertiary)] pt-1 flex items-center gap-1.5 flex-wrap">
-                            <span>
-                              {(() => {
-                                const rev = formatReviewerIdentity(p.supportApplication.reviewedBy);
-                                return (
-                                  <>
-                                    {rev.label}: <strong className="text-[var(--text-primary)]">{rev.display}</strong>
-                                  </>
-                                );
-                              })()}
-                            </span>
-                            {p.supportApplication.decisionDate && <span>• {p.supportApplication.decisionDate}</span>}
-                            {p.supportApplication.reviewerNotes && (
-                              <span className="text-[var(--text-secondary)] italic truncate max-w-md">"{p.supportApplication.reviewerNotes}"</span>
+                            {app.reviewedBy && (
+                              <span>
+                                {(() => {
+                                  const rev = formatReviewerIdentity(app.reviewedBy);
+                                  return (
+                                    <>
+                                      {rev.label}:{' '}
+                                      <strong className="text-[var(--text-primary)]">
+                                        {rev.display}
+                                      </strong>
+                                    </>
+                                  );
+                                })()}
+                              </span>
+                            )}
+                            {app.decisionDate && (
+                              <span>• {formatDisplayDate(app.decisionDate)}</span>
+                            )}
+                            {app.reviewerNotes && (
+                              <span className="text-[var(--text-secondary)] italic break-words max-w-md">
+                                &ldquo;{app.reviewerNotes}&rdquo;
+                              </span>
                             )}
                           </div>
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2.5 shrink-0 self-start md:self-center">
+                      <div className="flex items-center gap-2.5 shrink-0 self-start md:self-center flex-wrap">
                         {isApproved ? (
                           <div className="text-right">
                             <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5 justify-end">
@@ -383,13 +769,22 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                               Assigned to @college-dev Org
                             </span>
                           </div>
+                        ) : canResubmit ? (
+                          <button
+                            type="button"
+                            onClick={() => handleStudentApply(p)}
+                            className="btn btn-primary btn-sm text-xs flex items-center gap-1.5 shadow-sm group cursor-pointer"
+                          >
+                            <Send size={12} className="group-hover:translate-x-0.5 transition-transform" />
+                            <span>Update &amp; Resubmit</span>
+                          </button>
                         ) : hasApp ? (
                           <div className="text-right bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-1.5 rounded-lg">
                             <span className="text-xs font-semibold text-amber-400 block">
-                              Under Review
+                              {statusMeta.label}
                             </span>
                             <span className="text-[10px] text-[var(--text-tertiary)] block">
-                              Committee SLA ~48h
+                              Awaiting Committee Review
                             </span>
                           </div>
                         ) : (
@@ -408,6 +803,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                           onClick={() => onSelectProject?.(p)}
                           className="btn btn-secondary btn-sm text-xs p-2 text-[var(--text-tertiary)] hover:text-[var(--text-pure)] cursor-pointer"
                           title="View project details"
+                          aria-label={`View ${p.name} details`}
                         >
                           <ChevronRight size={14} />
                         </button>
@@ -432,6 +828,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                 </div>
                 {onOpenCreateProject && (
                   <button
+                    type="button"
                     onClick={onOpenCreateProject}
                     className="btn btn-primary btn-sm text-xs inline-flex items-center gap-1.5 shadow-sm mt-1 cursor-pointer"
                   >
@@ -459,7 +856,7 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {communitySupportedProjects.map(p => (
+                {communitySupportedProjects.map((p) => (
                   <div
                     key={p.id}
                     onClick={() => onSelectProject?.(p)}
@@ -481,13 +878,15 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                     </div>
 
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      {p.skills.slice(0, 4).map(skill => (
+                      {p.skills.slice(0, 4).map((skill) => (
                         <TechBadge key={skill} name={skill} />
                       ))}
                     </div>
 
                     <div className="pt-2.5 border-t border-[var(--border-subtle)] flex items-center justify-between text-xs text-[var(--text-tertiary)]">
-                      <span className="font-mono text-[var(--text-secondary)]">@{p.owner.username}</span>
+                      <span className="font-mono text-[var(--text-secondary)]">
+                        @{p.owner.username}
+                      </span>
                       <span className="text-blue-400 font-mono text-[11px] flex items-center gap-1">
                         <span>Inspect Project</span>
                         <ChevronRight size={12} />
@@ -498,13 +897,12 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
               </div>
             </div>
           ) : (
-            /* Program Evaluation Standard & Eligibility Guide */
             <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 space-y-4 shadow-sm">
               <div className="flex items-center justify-between pb-3 border-b border-[var(--border-subtle)]">
                 <div className="flex items-center gap-2">
                   <BookOpen size={16} className="text-blue-400" />
                   <h3 className="text-sm font-bold text-[var(--text-pure)]">
-                    Sponsorship Eligibility & Governance Standards
+                    Sponsorship Eligibility &amp; Governance Standards
                   </h3>
                 </div>
                 <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
@@ -555,37 +953,77 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
               </div>
             </div>
           )}
-
         </div>
       )}
 
       {/* ============================================================== */}
-      {/* MODE 2: REVIEW COMMITTEE DESK (For Faculty / Reviewers)       */}
+      {/* MODE 2: REVIEW COMMITTEE DESK (Authorized reviewers/mods/admins) */}
       {/* ============================================================== */}
-      {activeMode === 'reviewer' && (
+      {effectiveMode === 'reviewer' && isAuthorizedReviewer && (
         <div className="space-y-6">
-
-          {/* Admin Context Banner */}
-          <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start gap-3 text-xs text-amber-200">
-            <ShieldCheck size={18} className="text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-0.5">
-              <strong className="font-semibold block text-amber-300">Faculty & Review Board Workspace</strong>
-              <span className="text-[11.5px] leading-relaxed text-amber-200/80">
-                You are evaluating candidate applications against the official college engineering rubric. Approved repositories receive GitHub Organization admission, domain routing, and cloud infrastructure grants.
-              </span>
+          {/* Reviewer Context Banner */}
+          <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start justify-between gap-3 text-xs text-amber-200 flex-wrap">
+            <div className="flex items-start gap-3">
+              <ShieldCheck size={18} className="text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <strong className="font-semibold block text-amber-300">
+                  Faculty &amp; Review Board Workspace
+                </strong>
+                <span className="text-[11.5px] leading-relaxed text-amber-200/80">
+                  You are evaluating candidate applications against the official college engineering rubric. Server authorization and conflict-of-interest checks are enforced on every decision.
+                </span>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => void fetchReviewerApplications()}
+              disabled={isLoadingApplications}
+              className="btn btn-secondary btn-sm text-xs flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                size={12}
+                className={isLoadingApplications ? 'animate-spin' : ''}
+              />
+              <span>Refresh Queue</span>
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-
             {/* Left Column: Queue (1 col) */}
             <div className="space-y-3">
               <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-tertiary)] uppercase tracking-wider">
-                <span>Queue ({filteredReviewerProjects.length})</span>
-                <span className="font-mono text-[10px] text-blue-400">Active</span>
+                <span>Applications ({filteredReviewerApplications.length})</span>
+                <span className="font-mono text-[10px] text-blue-400">
+                  {currentUserRole}
+                </span>
               </div>
 
-              {/* A. Department Filter Chips */}
+              {/* Status Filter Chips */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(
+                  [
+                    { id: 'all', label: `All (${statusCounts.all})` },
+                    { id: 'submitted', label: `Submitted (${statusCounts.submitted})` },
+                    { id: 'under_review', label: `Under Review (${statusCounts.under_review})` },
+                    { id: 'changes_requested', label: `Changes (${statusCounts.changes_requested})` },
+                    { id: 'approved', label: `Approved (${statusCounts.approved})` },
+                    { id: 'declined', label: `Declined (${statusCounts.declined})` },
+                  ] as const
+                ).map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={() => handleStatusFilterChange(chip.id)}
+                    className={`status-pill cursor-pointer text-[10.5px] py-0.5 px-2.5 ${
+                      selectedStatusFilter === chip.id ? 'active' : ''
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Department Filter Chips (Honest unavailability notice) */}
               <div className="space-y-2 pb-1">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[10px] font-mono text-[var(--text-tertiary)] uppercase font-semibold mr-0.5">
@@ -600,9 +1038,15 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                     <button
                       key={chip.id}
                       type="button"
-                      className={`status-pill cursor-pointer text-[10.5px] py-0.5 px-2.5 ${selectedDepartment === chip.id ? 'active' : ''}`}
-                      onClick={() => setSelectedDepartment(chip.id)}
-                      title={chip.id !== 'all' ? 'Department metadata is not stored in the database or returned by the projects API' : 'Show all applications'}
+                      className={`status-pill cursor-pointer text-[10.5px] py-0.5 px-2.5 ${
+                        selectedDepartment === chip.id ? 'active' : ''
+                      }`}
+                      onClick={() => handleDepartmentChange(chip.id)}
+                      title={
+                        chip.id !== 'all'
+                          ? 'Department metadata is not stored in the Project schema or returned by /api/support-applications'
+                          : 'Show all applications'
+                      }
                     >
                       {chip.label}
                     </button>
@@ -611,11 +1055,14 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                 {selectedDepartment !== 'all' && (
                   <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 p-2 rounded-lg flex items-start gap-1.5 leading-relaxed">
                     <AlertCircle size={13} className="shrink-0 mt-0.5 text-amber-400" />
-                    <span>Department metadata is unavailable: The database schema and projects API do not track academic departments.</span>
+                    <span>
+                      Department metadata is unavailable: Project.department is not stored in the database or returned by the support applications API.
+                    </span>
                   </div>
                 )}
               </div>
 
+              {/* Queue List with Loading, Error & Empty States */}
               <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
                 {selectedDepartment !== 'all' ? (
                   <div className="p-5 text-center text-xs space-y-2.5 bg-[var(--bg-surface)] border border-amber-500/30 rounded-xl">
@@ -624,32 +1071,77 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                       <span>Department Filtering Unavailable</span>
                     </div>
                     <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
-                      Department filtering cannot be performed because department fields are not stored in the database or returned by the projects API.
+                      Department filtering cannot be performed until department metadata is added to the Project schema and support applications API.
                     </p>
                     <button
                       type="button"
-                      onClick={() => setSelectedDepartment('all')}
+                      onClick={() => handleDepartmentChange('all')}
                       className="btn btn-secondary btn-sm text-[11px] cursor-pointer"
                     >
                       View All Applications
                     </button>
                   </div>
-                ) : filteredReviewerProjects.length === 0 ? (
-                  <div className="p-5 text-center text-xs text-[var(--text-tertiary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl">
-                    No applications currently in the review queue.
+                ) : isLoadingApplications ? (
+                  <div className="p-6 text-center text-xs text-[var(--text-secondary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl space-y-2">
+                    <RefreshCw size={18} className="mx-auto animate-spin text-blue-400" />
+                    <p>Loading support applications...</p>
+                  </div>
+                ) : applicationsError ? (
+                  <div
+                    role="alert"
+                    className="p-5 text-center text-xs space-y-2.5 bg-[var(--bg-surface)] border border-rose-500/30 rounded-xl"
+                  >
+                    <div className="flex items-center justify-center gap-1.5 text-rose-400 font-semibold">
+                      <AlertCircle size={15} />
+                      <span>Failed to Load Queue</span>
+                    </div>
+                    <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                      {applicationsError}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void fetchReviewerApplications()}
+                      className="btn btn-secondary btn-sm text-[11px] cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : filteredReviewerApplications.length === 0 ? (
+                  <div className="p-5 text-center text-xs space-y-2.5 text-[var(--text-secondary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl">
+                    <FileText size={20} className="mx-auto text-[var(--text-tertiary)]" />
+                    <p>
+                      {applications.length === 0
+                        ? 'No community support applications have been submitted yet.'
+                        : 'No support applications match the selected status filter.'}
+                    </p>
+                    {selectedStatusFilter !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => handleStatusFilterChange('all')}
+                        className="btn btn-secondary btn-sm text-[11px] cursor-pointer"
+                      >
+                        Show All Statuses
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  filteredReviewerProjects.map(p => {
-                    const hasApp = !!p.supportApplication;
-                    const status = p.supportApplication?.status || 'independent';
-                    const isSelected = p.id === selectedProjectId;
-                    const isReviewed = hasApp && (p.supportApplication?.reviewedBy || p.supportApplication?.decisionDate || ['approved', 'changes_requested', 'declined'].includes(status));
+                  filteredReviewerApplications.map((app) => {
+                    const linkedProject = projectsById.get(app.projectId);
+                    const projectName = app.project?.name || linkedProject?.name || 'Untitled Project';
+                    const statusMeta = getSupportStatusMeta(app.status);
+                    const isSelected = app.id === selectedApplication?.id;
+                    const isReviewed = Boolean(
+                      app.reviewedBy ||
+                        app.decisionDate ||
+                        ['approved', 'changes_requested', 'declined'].includes(app.status)
+                    );
 
                     return (
-                      <div
-                        key={p.id}
-                        onClick={() => setSelectedProjectId(p.id)}
-                        className={`p-3.5 rounded-xl border cursor-pointer transition-all space-y-1.5 ${
+                      <button
+                        key={app.id}
+                        type="button"
+                        onClick={() => handleSelectApplication(app.id)}
+                        className={`w-full text-left p-3.5 rounded-xl border cursor-pointer transition-all space-y-1.5 ${
                           isSelected
                             ? 'bg-[var(--bg-surface-elevated)] border-blue-500 shadow-sm'
                             : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] hover:border-[var(--border-hover)]'
@@ -657,39 +1149,36 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-bold text-[var(--text-pure)] truncate">
-                            {p.name}
+                            {projectName}
                           </span>
-                          <span className={`text-[9.5px] font-mono px-2 py-0.5 rounded-full capitalize shrink-0 ${
-                            status === 'approved'
-                              ? 'bg-emerald-500/10 text-emerald-400'
-                              : status === 'submitted'
-                              ? 'bg-amber-500/10 text-amber-400'
-                              : status === 'changes_requested'
-                              ? 'bg-rose-500/10 text-rose-400'
-                              : 'bg-zinc-800 text-zinc-400'
-                          }`}>
-                            {hasApp ? status.replace('_', ' ') : 'independent'}
+                          <span
+                            className={`text-[9.5px] font-mono px-2 py-0.5 rounded-full shrink-0 ${statusMeta.pillClass}`}
+                          >
+                            {statusMeta.label}
                           </span>
                         </div>
 
-                        <div className="text-[11px] text-[var(--text-tertiary)] flex items-center justify-between font-mono">
-                          <span>@{p.owner.username}</span>
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] capitalize">
-                            {p.maturity}
+                        <div className="text-[11px] text-[var(--text-tertiary)] flex items-center justify-between font-mono gap-2">
+                          <span className="truncate">
+                            {linkedProject ? `@${linkedProject.owner.username}` : `Submitted ${formatDisplayDate(app.createdAt, 'Recent')}`}
                           </span>
+                          {linkedProject?.maturity && (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] capitalize shrink-0">
+                              {linkedProject.maturity}
+                            </span>
+                          )}
                         </div>
 
-                        {/* Reviewer attribution preview */}
-                        {isReviewed && p.supportApplication?.reviewedBy && (
+                        {isReviewed && app.reviewedBy && (
                           <div className="text-[10px] text-blue-400 font-mono truncate pt-1 border-t border-[var(--border-subtle)]/50">
                             {(() => {
-                              const rev = formatReviewerIdentity(p.supportApplication.reviewedBy);
+                              const rev = formatReviewerIdentity(app.reviewedBy);
                               return `✓ ${rev.label}: ${rev.display}`;
                             })()}
-                            {p.supportApplication.decisionDate ? ` (${p.supportApplication.decisionDate})` : ''}
+                            {app.decisionDate ? ` (${formatDisplayDate(app.decisionDate)})` : ''}
                           </div>
                         )}
-                      </div>
+                      </button>
                     );
                   })
                 )}
@@ -698,233 +1187,380 @@ export const SupportReviewerWorkspace: React.FC<SupportReviewerWorkspaceProps> =
 
             {/* Right Column: Review Details (2 cols) */}
             <div className="md:col-span-2">
-              {selectedProject ? (
-                <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl p-6 sm:p-7 space-y-6 shadow-sm">
-                  <div className="flex items-start justify-between gap-3 pb-4 border-b border-[var(--border-subtle)]">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h2 className="text-lg font-bold text-[var(--text-pure)]">
-                          {selectedProject.name}
+              {selectedApplication ? (
+                <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl p-5 sm:p-7 space-y-6 shadow-sm">
+                  <div className="flex items-start justify-between gap-3 pb-4 border-b border-[var(--border-subtle)] flex-wrap">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 className="text-lg font-bold text-[var(--text-pure)] break-words">
+                          {selectedApplication.project?.name ||
+                            selectedLinkedProject?.name ||
+                            'Project Application'}
                         </h2>
-                        {selectedProject.repoUrl && (
+                        {(selectedApplication.project?.repositoryUrl ||
+                          selectedLinkedProject?.repoUrl) && (
                           <a
-                            href={selectedProject.repoUrl}
+                            href={
+                              selectedApplication.project?.repositoryUrl ||
+                              selectedLinkedProject?.repoUrl
+                            }
                             target="_blank"
                             rel="noreferrer"
                             className="text-blue-400 hover:text-blue-300"
+                            aria-label="Open repository on GitHub"
                           >
                             <ExternalLink size={14} />
                           </a>
                         )}
                       </div>
-                      <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
-                        {selectedProject.summary}
+                      {selectedLinkedProject?.summary && (
+                        <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+                          {selectedLinkedProject.summary}
+                        </p>
+                      )}
+                      <p className="text-[11px] font-mono text-[var(--text-tertiary)] mt-1">
+                        Submitted {formatDisplayDate(selectedApplication.createdAt, 'Recently')}
                       </p>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                      {selectedProject.owner?.branchOrMajor && (
+                      {selectedLinkedProject?.owner?.branchOrMajor && (
                         <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                          {selectedProject.owner.branchOrMajor}
+                          {selectedLinkedProject.owner.branchOrMajor}
                         </span>
                       )}
-                      <span className="badge-tag shrink-0 capitalize">
-                        {selectedProject.track.replace('_', ' ')}
+                      <span
+                        className={`text-[10.5px] font-mono px-2.5 py-0.5 rounded-full font-semibold ${
+                          getSupportStatusMeta(selectedApplication.status).pillClass
+                        }`}
+                      >
+                        {getSupportStatusMeta(selectedApplication.status).label}
                       </span>
                     </div>
                   </div>
 
                   {/* Application Content */}
-                  {selectedProject.supportApplication ? (
-                    <div className="space-y-5 text-xs">
-                      {/* B. Official Reviewer Attribution Banner */}
-                      {(selectedProject.supportApplication.reviewedBy || selectedProject.supportApplication.decisionDate || ['approved', 'changes_requested', 'declined'].includes(selectedProject.supportApplication.status)) && (
-                        <div className="p-3.5 sm:p-4 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-3 shadow-2xs">
-                          <div className="flex items-center justify-between pb-2 border-b border-[var(--border-subtle)] flex-wrap gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <ShieldCheck size={16} className="text-blue-400 shrink-0" />
-                              <span className="font-bold text-xs text-[var(--text-pure)] truncate">
-                                Official Reviewer Attribution
-                              </span>
-                            </div>
-                            <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full capitalize font-semibold shrink-0 ${
-                              selectedProject.supportApplication.status === 'approved'
-                                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/25'
-                                : selectedProject.supportApplication.status === 'changes_requested'
-                                ? 'bg-amber-500/10 text-amber-400 border border-amber-500/25'
-                                : 'bg-rose-500/10 text-rose-400 border border-rose-500/25'
-                            }`}>
-                              Status: {selectedProject.supportApplication.status.replace('_', ' ')}
+                  <div className="space-y-5 text-xs">
+                    {/* Official Reviewer Attribution Banner */}
+                    {(selectedApplication.reviewedBy ||
+                      selectedApplication.decisionDate ||
+                      selectedApplication.reviewerNotes ||
+                      ['approved', 'changes_requested', 'declined'].includes(
+                        selectedApplication.status
+                      )) && (
+                      <div className="p-3.5 sm:p-4 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-3 shadow-2xs">
+                        <div className="flex items-center justify-between pb-2 border-b border-[var(--border-subtle)] flex-wrap gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ShieldCheck size={16} className="text-blue-400 shrink-0" />
+                            <span className="font-bold text-xs text-[var(--text-pure)] truncate">
+                              Official Reviewer Attribution
+                            </span>
+                          </div>
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold shrink-0 ${
+                              getSupportStatusMeta(selectedApplication.status).pillClass
+                            }`}
+                          >
+                            Status: {getSupportStatusMeta(selectedApplication.status).label}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 text-xs">
+                          {(() => {
+                            const rev = formatReviewerIdentity(selectedApplication.reviewedBy);
+                            return (
+                              <div className="min-w-0">
+                                <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block">
+                                  {rev.label}:
+                                </span>
+                                <span className="font-semibold text-[var(--text-pure)] break-words">
+                                  {rev.display}
+                                </span>
+                              </div>
+                            );
+                          })()}
+
+                          <div className="min-w-0">
+                            <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block">
+                              Review Date:
+                            </span>
+                            <span className="font-medium text-[var(--text-primary)] break-words">
+                              {formatDisplayDate(
+                                selectedApplication.decisionDate,
+                                'Decision Recorded'
+                              )}
                             </span>
                           </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 text-xs">
-                            {(() => {
-                              const rev = formatReviewerIdentity(selectedProject.supportApplication.reviewedBy);
-                              return (
-                                <div className="min-w-0">
-                                  <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block">{rev.label}:</span>
-                                  <span className="font-semibold text-[var(--text-pure)] break-words">
-                                    {rev.display}
-                                  </span>
-                                </div>
-                              );
-                            })()}
-
-                            <div className="min-w-0">
-                              <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block">Review Date:</span>
-                              <span className="font-medium text-[var(--text-primary)] break-words">
-                                {selectedProject.supportApplication.decisionDate ? new Date(selectedProject.supportApplication.decisionDate).toLocaleDateString() : 'Decision Recorded'}
-                              </span>
-                            </div>
-
-                            <div className="min-w-0">
-                              <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block">Review Status:</span>
-                              <span className="font-medium text-[var(--text-primary)] capitalize">
-                                {selectedProject.supportApplication.status.replace('_', ' ')}
-                              </span>
-                            </div>
-                          </div>
-
-                          {selectedProject.supportApplication.reviewerNotes && (
-                            <div className="pt-2 border-t border-[var(--border-subtle)]/60 text-xs">
-                              <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block mb-0.5">Reviewer Feedback:</span>
-                              <p className="text-[var(--text-secondary)] italic leading-relaxed break-words">
-                                "{selectedProject.supportApplication.reviewerNotes}"
-                              </p>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-1">
-                          <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">Target Audience:</span>
-                          <span className="text-[var(--text-pure)] font-semibold">
-                            {selectedProject.supportApplication.targetAudience}
-                          </span>
-                        </div>
-                        <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-1">
-                          <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">Next Milestone:</span>
-                          <span className="text-[var(--text-pure)] font-semibold">
-                            {selectedProject.supportApplication.nextMilestone}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">Requested Resources:</span>
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {selectedProject.supportApplication.requestedSupport.map((req, i) => (
-                            <span key={i} className="badge-tag text-xs py-1 px-2.5">
-                              {req}
+                          <div className="min-w-0">
+                            <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block">
+                              Review Status:
                             </span>
-                          ))}
+                            <span className="font-medium text-[var(--text-primary)]">
+                              {getSupportStatusMeta(selectedApplication.status).label}
+                            </span>
+                          </div>
                         </div>
-                      </div>
 
-                      {/* Standard Assessment Rubric */}
-                      <div className="p-4 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-2.5">
-                        <span className="font-bold text-[var(--text-pure)] text-xs block">
-                          Standard Committee Evaluation Rubric
+                        {selectedApplication.reviewerNotes && (
+                          <div className="pt-2 border-t border-[var(--border-subtle)]/60 text-xs">
+                            <span className="text-[10.5px] font-mono text-[var(--text-tertiary)] block mb-0.5">
+                              Reviewer Notes:
+                            </span>
+                            <p className="text-[var(--text-secondary)] italic leading-relaxed break-words">
+                              &ldquo;{selectedApplication.reviewerNotes}&rdquo;
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Problem Statement */}
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-1">
+                      <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">
+                        Problem Statement:
+                      </span>
+                      <p className="text-[var(--text-pure)] leading-relaxed break-words">
+                        {selectedApplication.problem}
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-1">
+                        <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">
+                          Target Audience:
                         </span>
-                        <div className="grid grid-cols-2 gap-2 text-[11.5px] text-[var(--text-secondary)]">
-                          <div className="flex items-center gap-1.5 text-emerald-400">
-                            <Check size={13} />
-                            <span>Active campus maintainer</span>
-                          </div>
-                          <div className="flex items-center gap-1.5 text-emerald-400">
-                            <Check size={13} />
-                            <span>Campus engineering relevance</span>
-                          </div>
-                          <div className="flex items-center gap-1.5 text-emerald-400">
-                            <Check size={13} />
-                            <span>Concrete deployment path</span>
-                          </div>
-                          <div className="flex items-center gap-1.5 text-emerald-400">
-                            <Check size={13} />
-                            <span>Verified repository commits</span>
-                          </div>
-                        </div>
+                        <span className="text-[var(--text-pure)] font-semibold break-words block">
+                          {selectedApplication.targetAudience}
+                        </span>
                       </div>
+                      <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-1">
+                        <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">
+                          Next Milestone:
+                        </span>
+                        <span className="text-[var(--text-pure)] font-semibold break-words block">
+                          {selectedApplication.nextMilestone}
+                        </span>
+                      </div>
+                    </div>
 
-                      {/* Conflict of Interest Declaration */}
-                      <div className="pt-3 border-t border-[var(--border-subtle)]">
+                    {/* Risks and Mitigations */}
+                    <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-1">
+                      <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">
+                        Risks &amp; Mitigations:
+                      </span>
+                      <p className="text-[var(--text-secondary)] leading-relaxed break-words">
+                        {selectedApplication.risksAndMitigations}
+                      </p>
+                    </div>
+
+                    {/* Requested Resources */}
+                    <div className="space-y-1.5">
+                      <span className="text-[var(--text-tertiary)] block text-[11px] font-mono">
+                        Requested Resources:
+                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {selectedApplication.requestedSupport.map((req, i) => (
+                          <span key={i} className="badge-tag text-xs py-1 px-2.5">
+                            {req}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Standard Assessment Rubric */}
+                    <div className="p-4 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-2.5">
+                      <span className="font-bold text-[var(--text-pure)] text-xs block">
+                        Standard Committee Evaluation Rubric
+                      </span>
+                      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11.5px] text-[var(--text-secondary)]">
+                        <li className="flex items-center gap-2">
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Active campus maintainer</span>
+                        </li>
+                        <li className="flex items-center gap-2">
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Campus engineering relevance</span>
+                        </li>
+                        <li className="flex items-center gap-2">
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Concrete deployment path</span>
+                        </li>
+                        <li className="flex items-center gap-2">
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Verified repository commits</span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    {decisionSuccess && (
+                      <div
+                        role="status"
+                        className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-xs flex items-center gap-2"
+                      >
+                        <CheckCircle2 size={14} className="shrink-0" />
+                        <span>{decisionSuccess}</span>
+                      </div>
+                    )}
+
+                    {/* Decision Workflow Controls */}
+                    {isSelectedReviewable ? (
+                      <div className="space-y-4 pt-3 border-t border-[var(--border-subtle)]">
+                        {selectedHasConflictOfInterest && (
+                          <div
+                            role="alert"
+                            className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs flex items-start gap-2"
+                          >
+                            <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                            <span>
+                              Conflict of interest detected: You own or belong to this project. Server rules prohibit evaluating your own project&apos;s support application.
+                            </span>
+                          </div>
+                        )}
+
                         <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[var(--text-primary)]">
                           <input
                             type="checkbox"
                             checked={noConflictDeclared}
-                            onChange={(e) => setNoConflictDeclared(e.target.checked)}
+                            disabled={Boolean(submittingDecision)}
+                            onChange={(e) => {
+                              setDecisionError(null);
+                              setNoConflictDeclared(e.target.checked);
+                            }}
                             className="mt-0.5 rounded accent-blue-500"
                           />
                           <span className="leading-snug text-[var(--text-secondary)]">
-                            I declare no conflict of interest (I am not a direct maintainer, applicant, or contributor to this repository).
+                            I declare no conflict of interest (I am not the owner, maintainer, or team member of this repository).
                           </span>
                         </label>
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor={notesId}
+                            className="text-xs text-[var(--text-secondary)] font-medium flex items-center justify-between gap-2"
+                          >
+                            <span>Decision Rationale &amp; Reviewer Notes</span>
+                            <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                              {notes.trim().length} chars
+                            </span>
+                          </label>
+                          <span id={notesHintId} className="text-[11px] text-[var(--text-tertiary)] block">
+                            At least {MIN_NEGATIVE_DECISION_NOTES_LENGTH} characters are required when requesting changes or declining an application.
+                          </span>
+                          <textarea
+                            ref={notesTextareaRef}
+                            id={notesId}
+                            rows={3}
+                            maxLength={2000}
+                            disabled={Boolean(submittingDecision)}
+                            value={notes}
+                            onChange={(e) => {
+                              setDecisionError(null);
+                              setNotes(e.target.value);
+                            }}
+                            aria-invalid={decisionError ? 'true' : 'false'}
+                            aria-describedby={
+                              decisionError ? `${notesHintId} ${notesErrorId}` : notesHintId
+                            }
+                            className={`w-full bg-[var(--bg-canvas)] border rounded-xl p-3 text-xs text-[var(--text-pure)] outline-none focus:border-blue-500 transition-colors ${
+                              decisionError ? 'border-rose-500/70' : 'border-[var(--border-default)]'
+                            }`}
+                            placeholder="Provide specific architecture feedback, milestone requirements, or approval notes..."
+                          />
+                        </div>
+
+                        {decisionError && (
+                          <div
+                            id={notesErrorId}
+                            role="alert"
+                            className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-400 text-xs flex items-start gap-2"
+                          >
+                            <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                            <span>{decisionError}</span>
+                          </div>
+                        )}
+
+                        <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm text-xs cursor-pointer justify-center disabled:opacity-50"
+                            disabled={!noConflictDeclared || Boolean(submittingDecision)}
+                            onClick={() => void handleDecision('changes_requested')}
+                          >
+                            {submittingDecision === 'changes_requested' ? (
+                              <RefreshCw size={13} className="animate-spin text-amber-400" />
+                            ) : (
+                              <AlertCircle size={13} className="text-amber-400" />
+                            )}
+                            <span>Request Changes</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm text-xs cursor-pointer text-rose-400 hover:text-rose-300 justify-center disabled:opacity-50"
+                            disabled={!noConflictDeclared || Boolean(submittingDecision)}
+                            onClick={() => void handleDecision('declined')}
+                          >
+                            {submittingDecision === 'declined' ? (
+                              <RefreshCw size={13} className="animate-spin" />
+                            ) : (
+                              <XCircle size={13} />
+                            )}
+                            <span>Decline</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm text-xs cursor-pointer shadow-md justify-center disabled:opacity-50"
+                            disabled={!noConflictDeclared || Boolean(submittingDecision)}
+                            onClick={() => void handleDecision('approved')}
+                          >
+                            {submittingDecision === 'approved' ? (
+                              <RefreshCw size={13} className="animate-spin text-white" />
+                            ) : (
+                              <CheckCircle2 size={13} className="text-white" />
+                            )}
+                            <span>Approve Sponsorship</span>
+                          </button>
+                        </div>
                       </div>
-
-                      {/* Review Notes */}
-                      <div className="space-y-1.5">
-                        <label className="text-xs text-[var(--text-secondary)] font-medium block">
-                          Decision Rationale & Feedback:
-                        </label>
-                        <textarea
-                          rows={3}
-                          className="w-full bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-xl p-3 text-xs text-[var(--text-pure)] outline-none focus:border-blue-500 transition-colors resize-none"
-                          placeholder="Provide specific architecture feedback or prerequisites for the student maintainer..."
-                          value={notes}
-                          onChange={(e) => setNotes(e.target.value)}
-                        />
+                    ) : (
+                      <div className="p-3.5 rounded-xl bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+                        Applications in{' '}
+                        <strong className="text-[var(--text-pure)]">
+                          {getSupportStatusMeta(selectedApplication.status).label}
+                        </strong>{' '}
+                        status cannot be decided again until the project owner or maintainer submits an updated application.
                       </div>
-
-                      {/* Decision Action Buttons */}
-                      <div className="flex items-center justify-end gap-3 pt-2">
-                        <button
-                          className="btn btn-secondary btn-sm text-xs cursor-pointer"
-                          disabled={!noConflictDeclared}
-                          onClick={() => handleDecision('changes_requested')}
-                        >
-                          <AlertCircle size={13} className="text-amber-400" />
-                          <span>Request Changes</span>
-                        </button>
-
-                        <button
-                          className="btn btn-secondary btn-sm text-xs cursor-pointer text-rose-400 hover:text-rose-300"
-                          disabled={!noConflictDeclared}
-                          onClick={() => handleDecision('declined')}
-                        >
-                          <XCircle size={13} />
-                          <span>Decline</span>
-                        </button>
-
-                        <button
-                          className="btn btn-primary btn-sm text-xs cursor-pointer shadow-md"
-                          disabled={!noConflictDeclared}
-                          onClick={() => handleDecision('approved')}
-                        >
-                          <CheckCircle2 size={13} className="text-white" />
-                          <span>Approve Sponsorship</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-center py-12 text-xs text-[var(--text-secondary)] space-y-2">
-                      <FileText size={28} className="mx-auto text-[var(--text-tertiary)]" />
-                      <p>This project has not submitted a formal Community Sponsorship application yet.</p>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               ) : (
-                <div className="p-12 text-center text-xs text-[var(--text-secondary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl">
-                  Select a project from the left queue to review.
+                <div className="p-12 text-center text-xs text-[var(--text-secondary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl space-y-2">
+                  <FileText size={24} className="mx-auto text-[var(--text-tertiary)]" />
+                  <p>
+                    {filteredReviewerApplications.length > 0
+                      ? 'Select an application from the left queue to review.'
+                      : 'No support application selected.'}
+                  </p>
                 </div>
               )}
             </div>
-
           </div>
         </div>
       )}
-
     </div>
   );
 };
