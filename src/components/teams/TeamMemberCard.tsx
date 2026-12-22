@@ -175,7 +175,7 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
       label: "Head",
       icon: Award,
       badgeStyle:
-        "bg-purple-500/10 text-purple-400 border-purple-500/30",
+        "bg-[var(--bg-surface-elevated)] text-[var(--text-pure)] border-[var(--border-hover)]",
     },
     mentor: {
       label: "Mentor",
@@ -187,13 +187,13 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
       label: "Core Team",
       icon: Code,
       badgeStyle:
-        "bg-blue-500/10 text-blue-400 border-blue-500/30",
+        "bg-[var(--accent-primary-subtle)] text-[var(--accent-primary)] border-[var(--border-hover)]",
     },
   }[member.role] || {
     label: "Core Team",
     icon: Code,
     badgeStyle:
-      "bg-blue-500/10 text-blue-400 border-blue-500/30",
+      "bg-[var(--accent-primary-subtle)] text-[var(--accent-primary)] border-[var(--border-hover)]",
   };
 
   const RoleIcon = roleInfo.icon;
@@ -234,20 +234,20 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
           style={{ backfaceVisibility: "hidden", WebkitBackfaceVisibility: "hidden" }}
           className={`${
             !isFlipped ? "relative" : "absolute inset-0"
-          } w-full rounded-[1.6rem] border p-5 sm:p-6 sm:px-7 transition-all duration-300 cursor-pointer select-none group [backface-visibility:hidden] flex items-center ${
+          } w-full rounded-[1.5rem] sm:rounded-[1.6rem] border p-4 sm:p-6 sm:px-7 transition-all duration-300 cursor-pointer select-none group [backface-visibility:hidden] flex items-center ${
             prominent
               ? "border-[var(--border-default)] hover:border-[var(--border-hover)] bg-[var(--bg-surface)]/95 shadow-xl shadow-black/10 dark:shadow-black/40 hover:shadow-2xl hover:shadow-black/15 dark:hover:shadow-black/50"
               : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 opacity-90 shadow-md shadow-black/5 dark:shadow-black/20 hover:border-[var(--border-default)]"
           } ${isFlipped ? "pointer-events-none" : ""}`}
         >
-          <div className="flex w-full items-center justify-between gap-4 sm:gap-6">
-            <div className="flex items-center gap-4 sm:gap-5 min-w-0 flex-1">
+          <div className="flex w-full items-center justify-between gap-3 sm:gap-6">
+            <div className="flex items-start sm:items-center gap-3 sm:gap-5 min-w-0 flex-1">
               {showFallbackAvatar ? (
                 <div
-                  className="h-16 w-16 sm:h-20 sm:w-20 rounded-full border border-[var(--border-subtle)] bg-gradient-to-br from-slate-900 via-zinc-900 to-indigo-950 flex items-center justify-center shadow-md select-none shrink-0 transition-transform duration-300 group-hover:scale-105 ring-1 ring-white/10 dark:ring-white/15"
+                  className="h-12 w-12 sm:h-20 sm:w-20 rounded-full border border-[var(--border-subtle)] bg-gradient-to-br from-slate-900 via-zinc-900 to-indigo-950 flex items-center justify-center shadow-md select-none shrink-0 transition-transform duration-300 group-hover:scale-105 ring-1 ring-white/10 dark:ring-white/15"
                   aria-hidden="true"
                 >
-                  <span className="font-mono text-base sm:text-lg font-bold tracking-wider text-slate-100">
+                  <span className="font-mono text-sm sm:text-lg font-bold tracking-wider text-slate-100">
                     {getInitials(member.name)}
                   </span>
                 </div>
@@ -256,21 +256,32 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
                   src={imgSrc}
                   alt={member.name}
                   onError={() => setImgError(true)}
-                  className="h-16 w-16 sm:h-20 sm:w-20 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] object-cover shadow-sm shrink-0 transition-transform duration-300 group-hover:scale-105"
+                  className="h-12 w-12 sm:h-20 sm:w-20 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] object-cover shadow-sm shrink-0 transition-transform duration-300 group-hover:scale-105"
                 />
               )}
 
               <div className="min-w-0 space-y-1 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2">
                   <span
                     className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] sm:text-xs font-medium border ${roleInfo.badgeStyle}`}
                   >
                     <RoleIcon size={12} strokeWidth={2} className="shrink-0" />
                     <span>{roleInfo.label}</span>
                   </span>
+
+                  <button
+                    type="button"
+                    onClick={toggleFlip}
+                    aria-label={`View profile for ${member.name}`}
+                    title="View profile"
+                    className="sm:hidden inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/90 px-2 py-1 text-[11px] font-mono text-[var(--text-secondary)] hover:text-[var(--text-pure)] shrink-0 cursor-pointer"
+                  >
+                    <Layers size={12} className="text-[var(--accent-primary)] shrink-0" />
+                    <ArrowUpRight size={11} className="text-[var(--text-tertiary)] shrink-0" />
+                  </button>
                 </div>
 
-                <h3 className="text-lg sm:text-xl font-bold tracking-tight text-[var(--text-pure)] leading-snug">
+                <h3 className="text-base sm:text-xl font-bold tracking-tight text-[var(--text-pure)] leading-snug">
                   {member.name}
                 </h3>
 
@@ -346,17 +357,17 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
               </div>
             </div>
 
-            {/* Profile trigger button / pill with 3D flip affordance */}
-            <div className="relative group/flip shrink-0">
+            {/* Desktop Profile trigger button / pill with 3D flip affordance */}
+            <div className="relative group/flip shrink-0 hidden sm:block">
               <button
                 type="button"
                 onClick={toggleFlip}
                 aria-label={`View profile for ${member.name}`}
                 title="View profile"
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/90 hover:bg-[var(--bg-surface-elevated)] hover:border-[var(--border-default)] px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-mono font-medium text-[var(--text-secondary)] hover:text-[var(--text-pure)] transition-all shrink-0 shadow-2xs cursor-pointer group/btn"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/90 hover:bg-[var(--bg-surface-elevated)] hover:border-[var(--border-default)] px-3 py-2 text-xs font-mono font-medium text-[var(--text-secondary)] hover:text-[var(--text-pure)] transition-all shrink-0 shadow-2xs cursor-pointer group/btn"
               >
-                <Layers size={13} className="text-sky-400 group-hover/btn:rotate-180 transition-transform duration-500 shrink-0" />
-                <span className="hidden sm:inline">Profile</span>
+                <Layers size={13} className="text-[var(--accent-primary)] group-hover/btn:rotate-180 transition-transform duration-500 shrink-0" />
+                <span>Profile</span>
                 <ArrowUpRight size={12} className="text-[var(--text-tertiary)] group-hover/btn:translate-x-0.5 group-hover/btn:-translate-y-0.5 transition-transform shrink-0" />
               </button>
             </div>
@@ -376,7 +387,7 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
           }}
           className={`${
             isFlipped ? "relative" : "absolute inset-0"
-          } w-full rounded-[2rem] border transition-all duration-300 border-[var(--border-default)] hover:border-[var(--border-hover)] bg-[var(--bg-surface)] p-6 sm:p-8 cursor-pointer select-none [backface-visibility:hidden] flex flex-col justify-between shadow-2xl shadow-black/15 dark:shadow-black/50 ${
+          } w-full rounded-[1.5rem] sm:rounded-[1.75rem] border transition-all duration-300 border-[var(--border-default)] hover:border-[var(--border-hover)] bg-[var(--bg-surface)] p-4 sm:p-7 cursor-pointer select-none [backface-visibility:hidden] flex flex-col justify-between shadow-2xl shadow-black/15 dark:shadow-black/50 ${
             !isFlipped ? "pointer-events-none" : ""
           }`}
         >
@@ -438,25 +449,29 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
           {/* Structured Details: Qualification, Experience, Specialization */}
           <div className="space-y-3 sm:space-y-3.5 my-auto shrink-0">
             {/* Qualification */}
-            <div className="flex items-center gap-3 text-xs sm:text-sm">
-              <GraduationCap size={18} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0" />
-              <span className="w-24 sm:w-28 font-bold text-[var(--text-pure)] shrink-0">
-                Qualification
-              </span>
-              <span className="text-[var(--border-default)] select-none">|</span>
-              <span className="text-[var(--text-secondary)] truncate">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 text-xs sm:text-sm">
+              <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+                <GraduationCap size={18} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0" />
+                <span className="sm:w-28 font-bold text-[var(--text-pure)] shrink-0">
+                  Qualification
+                </span>
+              </div>
+              <span className="hidden sm:inline text-[var(--border-default)] select-none">|</span>
+              <span className="text-[var(--text-secondary)] pl-6 sm:pl-0 break-words">
                 {member.qualifications || "N/A"}
               </span>
             </div>
 
             {/* Experience */}
-            <div className="flex items-start gap-3 text-xs sm:text-sm">
-              <Briefcase size={18} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0 mt-0.5" />
-              <span className="w-24 sm:w-28 font-bold text-[var(--text-pure)] shrink-0 pt-0.5">
-                Experience
-              </span>
-              <span className="text-[var(--border-default)] select-none pt-0.5">|</span>
-              <div className="text-[var(--text-secondary)] min-w-0 space-y-1 leading-snug">
+            <div className="flex flex-col sm:flex-row sm:items-start gap-1 sm:gap-3 text-xs sm:text-sm">
+              <div className="flex items-center gap-2 sm:gap-3 shrink-0 pt-0.5">
+                <Briefcase size={18} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0" />
+                <span className="sm:w-28 font-bold text-[var(--text-pure)] shrink-0">
+                  Experience
+                </span>
+              </div>
+              <span className="hidden sm:inline text-[var(--border-default)] select-none pt-0.5">|</span>
+              <div className="text-[var(--text-secondary)] min-w-0 pl-6 sm:pl-0 space-y-1 leading-snug">
                 {experienceParts.length > 0 ? (
                   experienceParts.map((part, idx) => (
                     <div key={idx} className="break-words">
@@ -470,13 +485,15 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
             </div>
 
             {/* Specialization */}
-            <div className="flex items-start gap-3 text-xs sm:text-sm">
-              <Layers size={18} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0 mt-0.5" />
-              <span className="w-24 sm:w-28 font-bold text-[var(--text-pure)] shrink-0 pt-0.5">
-                Specialization
-              </span>
-              <span className="text-[var(--border-default)] select-none pt-0.5">|</span>
-              <div className="flex flex-wrap gap-1.5 pt-0.5 min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-start gap-1.5 sm:gap-3 text-xs sm:text-sm">
+              <div className="flex items-center gap-2 sm:gap-3 shrink-0 pt-0.5">
+                <Layers size={18} strokeWidth={2} className="text-[var(--text-secondary)] shrink-0" />
+                <span className="sm:w-28 font-bold text-[var(--text-pure)] shrink-0">
+                  Specialization
+                </span>
+              </div>
+              <span className="hidden sm:inline text-[var(--border-default)] select-none pt-0.5">|</span>
+              <div className="flex flex-wrap gap-1.5 pt-0.5 pl-6 sm:pl-0 min-w-0">
                 {specializationSkills.map((skill, idx) => (
                   <span
                     key={idx}
@@ -492,8 +509,8 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
 
           {/* Quote Description Box */}
           {member.description && (
-            <div className="mt-4 sm:mt-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/50 px-4 py-3 sm:px-5 sm:py-3.5 flex items-center gap-3.5 shrink-0">
-              <span className="text-sky-400 font-serif font-black text-2xl leading-none select-none shrink-0">
+            <div className="mt-4 sm:mt-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/50 px-3.5 py-3 sm:px-5 sm:py-3.5 flex items-center gap-3 shrink-0">
+              <span className="hidden sm:inline text-[var(--accent-primary)] font-serif font-black text-2xl leading-none select-none shrink-0">
                 &ldquo;&ldquo;
               </span>
               <p className="text-xs sm:text-sm italic text-[var(--text-secondary)] leading-relaxed">
@@ -503,9 +520,9 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
           )}
 
           {/* Bottom Row: Socials on left, Flip back on right */}
-          <div className="mt-5 sm:mt-6 flex items-center justify-between gap-4 pt-1 shrink-0">
+          <div className="mt-4 sm:mt-6 flex flex-wrap items-center justify-between gap-3 pt-1 shrink-0">
             {/* Social action icons */}
-            <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="flex items-center gap-2 sm:gap-3">
               {links.map((item) => {
                 const Icon = item.icon;
                 return (
@@ -517,7 +534,7 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     target={item.external ? "_blank" : undefined}
                     rel={item.external ? "noreferrer" : undefined}
-                    className="inline-flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] transition-all hover:scale-105 hover:border-[var(--border-hover)] hover:text-[var(--text-pure)] shadow-sm"
+                    className="inline-flex h-9 w-9 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] transition-all hover:scale-105 hover:border-[var(--border-hover)] hover:text-[var(--text-pure)] shadow-sm"
                   >
                     <Icon />
                   </a>
@@ -538,7 +555,7 @@ export const TeamMemberCard: React.FC<TeamMemberCardProps> = ({
                   }}
                   aria-label={`Email: ${member.email}`}
                   title={copiedEmail ? "Copied to clipboard!" : member.email}
-                  className="inline-flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] transition-all hover:scale-105 hover:border-[var(--border-hover)] hover:text-[var(--text-pure)] shadow-sm cursor-pointer"
+                  className="inline-flex h-9 w-9 sm:h-11 sm:w-11 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] transition-all hover:scale-105 hover:border-[var(--border-hover)] hover:text-[var(--text-pure)] shadow-sm cursor-pointer"
                 >
                   {copiedEmail ? (
                     <Check className="h-4 w-4 text-emerald-400" strokeWidth={2} aria-hidden="true" />

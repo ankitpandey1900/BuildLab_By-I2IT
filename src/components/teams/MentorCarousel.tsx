@@ -121,21 +121,22 @@ export const MentorCarousel: React.FC<MentorCarouselProps> = ({
     );
   }
 
-  // Calculate card width & gap based on container width
-  const isMobile = containerWidth < 640;
+  // Calculate card width & gap cleanly across SSR fallback and live container measurements
+  const isMeasured = containerWidth > 0;
+  const isMobile = isMeasured ? containerWidth < 640 : false;
   const gap = isMobile ? 16 : 24;
-  const cardWidth = containerWidth
+  const cardWidth = isMeasured
     ? isMobile
-      ? Math.max(280, Math.min(containerWidth - 44, 460))
-      : Math.min(containerWidth * 0.78, 700)
-    : 660;
+      ? Math.max(272, Math.min(containerWidth - 36, 460))
+      : Math.min(containerWidth * 0.78, 780)
+    : undefined;
 
-  // Center offset so active card is centered exactly in container
-  const centerOffset = (containerWidth - cardWidth) / 2;
-  const targetX = centerOffset - activeIndex * (cardWidth + gap);
+  // Center offset so active card is centered exactly once measured
+  const centerOffset = isMeasured && cardWidth ? (containerWidth - cardWidth) / 2 : 0;
+  const targetX = isMeasured && cardWidth ? centerOffset - activeIndex * (cardWidth + gap) : 0;
 
   // Drag boundaries for elastic feedback
-  const minX = centerOffset - maxIndex * (cardWidth + gap);
+  const minX = isMeasured && cardWidth ? centerOffset - maxIndex * (cardWidth + gap) : 0;
   const maxX = centerOffset;
 
   return (
@@ -214,10 +215,10 @@ export const MentorCarousel: React.FC<MentorCarouselProps> = ({
               onClick={() => {
                 if (!isActive) goTo(index);
               }}
-              style={{
-                width: `${cardWidth}px`,
-              }}
+              style={cardWidth ? { width: `${cardWidth}px` } : undefined}
               className={`shrink-0 transition-all duration-300 ${
+                cardWidth ? "" : "w-[calc(100%-2rem)] max-w-[780px] mx-auto"
+              } ${
                 isActive ? "" : "cursor-pointer"
               }`}
               animate={{
@@ -248,13 +249,37 @@ export const MentorCarousel: React.FC<MentorCarouselProps> = ({
         })}
       </motion.div>
 
-      {/* Indicator dots with smooth morphing animation */}
-      <CarouselIndicators
-        members={memberList}
-        activeIndex={activeIndex}
-        onSelect={goTo}
-        carouselId={id}
-      />
+      {/* Indicator dots + touch-friendly mobile navigation controls */}
+      <div className="mt-5 flex items-center justify-center gap-3 px-4">
+        {total > 1 && (
+          <button
+            type="button"
+            onClick={handlePrev}
+            aria-label="Previous profile"
+            className="md:hidden inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-pure)] hover:border-[var(--border-hover)] transition-colors cursor-pointer"
+          >
+            <ChevronLeft size={16} />
+          </button>
+        )}
+
+        <CarouselIndicators
+          members={memberList}
+          activeIndex={activeIndex}
+          onSelect={goTo}
+          carouselId={id}
+        />
+
+        {total > 1 && (
+          <button
+            type="button"
+            onClick={handleNext}
+            aria-label="Next profile"
+            className="md:hidden inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-pure)] hover:border-[var(--border-hover)] transition-colors cursor-pointer"
+          >
+            <ChevronRight size={16} />
+          </button>
+        )}
+      </div>
     </div>
   );
 };

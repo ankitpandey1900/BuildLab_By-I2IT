@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import type { TeamMember } from "@/data/teamsData";
 
@@ -20,10 +20,15 @@ export const CarouselIndicators: React.FC<CarouselIndicatorsProps> = ({
   carouselId = "mentors",
 }) => {
   const list = members || mentors || [];
+  const [hasMounted, setHasMounted] = useState(false);
+
+  useEffect(() => {
+    setHasMounted(true);
+  }, []);
 
   return (
     <div
-      className="mt-6 flex items-center justify-center gap-2.5"
+      className="flex flex-wrap items-center justify-center gap-2"
       role="tablist"
       aria-label="Select carousel slide"
     >
@@ -37,11 +42,11 @@ export const CarouselIndicators: React.FC<CarouselIndicatorsProps> = ({
             aria-selected={isSelected}
             aria-label={`View ${member.name}`}
             onClick={() => onSelect(index)}
-            className="group relative flex h-6 items-center justify-center py-2 focus:outline-none"
+            className="group relative flex min-h-9 items-center justify-center px-1 py-2 focus:outline-none cursor-pointer"
           >
             {isSelected ? (
               <motion.span
-                layoutId={`active-carousel-pill-${carouselId}`}
+                layoutId={hasMounted ? `active-carousel-pill-${carouselId}` : undefined}
                 className="h-2 w-7 rounded-full bg-zinc-900 dark:bg-white shadow-[0_2px_8px_rgba(0,0,0,0.25)] dark:shadow-[0_0_12px_rgba(255,255,255,0.45)]"
                 transition={{ type: "spring", stiffness: 350, damping: 30 }}
               />
