@@ -47,12 +47,12 @@ export const SignUpForm: React.FC = () => {
   };
 
   return (
-    <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[var(--bg-canvas)] p-4 sm:p-6">
+    <main className="relative flex min-h-[100dvh] items-center justify-center overflow-x-hidden bg-[var(--bg-canvas)] px-4 py-6 sm:p-6">
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_35%,rgba(88,135,97,0.13),transparent_60%)]"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_35%,rgba(161,161,170,0.08),transparent_60%)]"
       />
-      <section className="relative w-full max-w-[440px] space-y-6 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 shadow-[0_20px_50px_rgba(0,0,0,0.45)] sm:p-8">
+      <section className="relative w-full max-w-[440px] space-y-6 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-[0_20px_50px_rgba(0,0,0,0.45)] sm:p-8">
         <div className="flex items-center gap-3">
           <img
             src="/icon.webp"
@@ -66,7 +66,7 @@ export const SignUpForm: React.FC = () => {
         </div>
 
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-[var(--text-pure)] sm:text-2xl">
+          <h1 className="font-display text-xl font-semibold tracking-tight text-[var(--text-pure)] sm:text-2xl">
             Join the community
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
@@ -86,7 +86,7 @@ export const SignUpForm: React.FC = () => {
               required
               value={name}
               onChange={(event) => setName(event.target.value)}
-              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-emerald-500/50 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
+              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-[var(--border-focus)] focus:outline-none focus:ring-1 focus:ring-[var(--border-focus)]"
             />
           </label>
           <label className="block space-y-1.5">
@@ -98,7 +98,7 @@ export const SignUpForm: React.FC = () => {
               required
               value={email}
               onChange={(event) => setEmail(event.target.value)}
-              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-emerald-500/50 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
+              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-[var(--border-focus)] focus:outline-none focus:ring-1 focus:ring-[var(--border-focus)]"
             />
           </label>
           <label className="block space-y-1.5">
@@ -112,7 +112,7 @@ export const SignUpForm: React.FC = () => {
               required
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-emerald-500/50 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
+              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-[var(--border-focus)] focus:outline-none focus:ring-1 focus:ring-[var(--border-focus)]"
             />
             <span className="block text-xs text-[var(--text-tertiary)]">Use at least 12 characters.</span>
           </label>
@@ -125,12 +125,12 @@ export const SignUpForm: React.FC = () => {
               required
               value={confirmPassword}
               onChange={(event) => setConfirmPassword(event.target.value)}
-              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-emerald-500/50 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
+              className="min-h-11 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] px-3 text-sm text-[var(--text-pure)] focus:border-[var(--border-focus)] focus:outline-none focus:ring-1 focus:ring-[var(--border-focus)]"
             />
           </label>
 
           {errorMessage && (
-            <p role="alert" className="rounded-lg border border-rose-500/25 bg-rose-500/5 px-3 py-2.5 text-sm text-rose-200">
+            <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-sm text-rose-700 dark:text-rose-200">
               {errorMessage}
             </p>
           )}
@@ -138,7 +138,7 @@ export const SignUpForm: React.FC = () => {
           <button
             type="submit"
             disabled={isSubmitting}
-            className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[var(--text-pure)] px-5 text-sm font-semibold text-[var(--text-inverse)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+            className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[var(--text-pure)] px-5 text-sm font-semibold text-[var(--text-inverse)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
           >
             {isSubmitting ? (
               <>
@@ -158,7 +158,7 @@ export const SignUpForm: React.FC = () => {
           Already have an account?{" "}
           <Link
             href="/sign-in"
-            className="font-medium text-emerald-300 underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+            className="font-medium text-[var(--accent-primary)] underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
           >
             Sign in
           </Link>
