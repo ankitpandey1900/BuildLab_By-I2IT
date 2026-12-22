@@ -1,40 +1,10 @@
 import { NextResponse } from "next/server";
-import crypto from "crypto";
 import { prisma } from "@/lib/prisma";
+import { verifyGitHubWebhookSignature } from "@/lib/webhook-signature";
 
 export const dynamic = "force-dynamic";
 
 const db = prisma as any;
-
-function verifySignature(rawBody: string, signatureHeader: string | null, secret?: string): boolean {
-  if (!secret) {
-    // If webhook secret isn't configured in environment, allow testing in development
-    return true;
-  }
-  if (!signatureHeader) {
-    return false;
-  }
-
-  const parts = signatureHeader.split("=");
-  if (parts.length !== 2 || parts[0] !== "sha256") {
-    return false;
-  }
-
-  const expectedSignature = parts[1];
-  const computedSignature = crypto
-    .createHmac("sha256", secret)
-    .update(rawBody, "utf8")
-    .digest("hex");
-
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature, "hex"),
-      Buffer.from(computedSignature, "hex")
-    );
-  } catch {
-    return false;
-  }
-}
 
 async function findStudentByGitHubOrEmail(githubUsername?: string | null, email?: string | null) {
   if (githubUsername) {
@@ -81,9 +51,9 @@ export async function POST(request: Request) {
 
   const rawBody = await request.text();
 
-  // 1. Signature Verification
+  // 1. Signature Verification (fails closed in production when secret is missing)
   const webhookSecret = process.env.GITHUB_WEBHOOK_SECRET;
-  if (webhookSecret && !verifySignature(rawBody, signature, webhookSecret)) {
+  if (!verifyGitHubWebhookSignature(rawBody, signature, webhookSecret)) {
     return NextResponse.json({ message: "Invalid webhook signature." }, { status: 401 });
   }
 
@@ -331,6 +301,10 @@ export async function POST(request: Request) {
         },
       },
     });
+
+    if (contributionsRecorded > 0) {
+      (globalThis as Record<string, unknown>).__buildlabCampusSnapshot = undefined;
+    }
 
     return NextResponse.json({
       ok: true,
