@@ -34,7 +34,7 @@ export const BentoGridItem = ({
     <CardSpotlight
       onClick={onClick}
       className={cn(
-        "group/bento transition-all duration-200 p-4 sm:p-5 cursor-pointer shadow-sm hover:shadow-md hover:-translate-y-0.5 border border-[var(--border-subtle)] hover:border-[var(--border-hover)] flex flex-col justify-between min-h-[17rem]",
+        "group/bento transition-colors duration-150 p-4 sm:p-5 cursor-pointer shadow-sm border border-[var(--border-subtle)] hover:border-[var(--border-hover)] flex flex-col justify-between min-h-[17rem]",
         className
       )}
     >

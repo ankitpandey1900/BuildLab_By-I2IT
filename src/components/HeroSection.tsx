@@ -1,7 +1,6 @@
 import React from 'react';
 import { Plus, Compass, GitBranch, ShieldCheck } from 'lucide-react';
 import { Spotlight } from './ui/spotlight';
-import { ShimmerButton } from './ui/shimmer-button';
 
 interface HeroSectionProps {
   onExplore: () => void;
@@ -17,10 +16,8 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
   communitySupportedCount
 }) => {
   return (
-    <section className="relative overflow-hidden pt-6 pb-8 border-b border-[var(--border-subtle)] mb-6">
-      {/* Dual Spotlight Beams from top-left and top-right */}
-      <Spotlight className="-top-36 left-0 md:left-32 md:-top-20" fill="white" side="left" />
-      <Spotlight className="-top-36 right-0 md:right-32 md:-top-20" fill="white" side="right" />
+    <section className="relative overflow-hidden pt-5 pb-6 border-b border-[var(--border-subtle)] mb-6">
+      <Spotlight className="-top-36 right-0 md:right-20 md:-top-24" fill="#94a3b8" side="right" />
 
       {/* Background Dots Pattern with radial vignette */}
       <div 
@@ -32,7 +29,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       />
 
       <div className="relative z-10 max-w-3xl">
-        <h1 className="text-2xl sm:text-4xl md:text-5xl font-bold tracking-tight text-[var(--text-pure)] mb-3 leading-[1.12]">
+        <h1 className="font-display text-[clamp(1.75rem,1.25rem+1.6vw,2.75rem)] font-semibold tracking-tight text-[var(--text-pure)] mb-2.5 leading-[1.1]">
           Ship open source on campus.
         </h1>
 
@@ -42,12 +39,12 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
 
         {/* Lean Action Buttons */}
         <div className="flex items-center gap-3 mb-5 flex-wrap">
-          <ShimmerButton onClick={onNewProject}>
+          <button type="button" className="btn btn-primary text-xs sm:text-sm" onClick={onNewProject}>
             <Plus size={14} />
             <span>Publish project</span>
-          </ShimmerButton>
+          </button>
 
-          <button className="btn btn-secondary text-xs sm:text-sm" onClick={onExplore}>
+          <button type="button" className="btn btn-secondary text-xs sm:text-sm" onClick={onExplore}>
             <Compass size={14} />
             <span>Explore directory</span>
           </button>

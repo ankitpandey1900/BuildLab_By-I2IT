@@ -213,7 +213,7 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Bell size={16} aria-hidden="true" />
                 {unreadCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-indigo-600 text-[9.5px] font-bold text-white flex items-center justify-center font-mono ring-2 ring-[var(--bg-surface)]">
+                  <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-[var(--accent-primary)] text-[9.5px] font-bold text-[var(--text-inverse)] flex items-center justify-center font-mono ring-2 ring-[var(--bg-surface)]">
                     {unreadCount > 9 ? '9+' : unreadCount}
                   </span>
                 )}

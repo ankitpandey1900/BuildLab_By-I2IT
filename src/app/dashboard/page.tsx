@@ -13,7 +13,12 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export default async function DashboardPage() {
+export default async function DashboardPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ project?: string }>;
+}) {
+  const resolvedSearchParams = searchParams ? await searchParams : undefined;
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session?.user) redirect("/sign-in");
 
@@ -169,6 +174,7 @@ export default async function DashboardPage() {
       initialHasMoreProjects={projectBatch.hasMore}
       initialRequests={collaborationRequests}
       initialNotifications={notifications}
+      initialProjectSlug={resolvedSearchParams?.project}
     />
   );
 }

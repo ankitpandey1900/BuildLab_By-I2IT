@@ -54,6 +54,7 @@ interface AppProps {
   initialHasMoreProjects?: boolean;
   initialRequests?: CollaborationRequest[];
   initialNotifications?: NotificationItem[];
+  initialProjectSlug?: string;
 }
 
 export const App: React.FC<AppProps> = ({ 
@@ -62,7 +63,8 @@ export const App: React.FC<AppProps> = ({
   initialArchivedProjects,
   initialHasMoreProjects = false,
   initialRequests: persistedRequests,
-  initialNotifications: persistedNotifications
+  initialNotifications: persistedNotifications,
+  initialProjectSlug,
 }) => {
   const [projects, setProjects] = useState<Project[]>(persistedProjects ?? []);
   const [archivedProjects, setArchivedProjects] = useState<Project[]>(initialArchivedProjects ?? []);
@@ -76,7 +78,10 @@ export const App: React.FC<AppProps> = ({
   // Navigation
   const [currentTab, setCurrentTab] = useState<'home' | 'catalog' | 'collab' | 'support' | 'profile' | 'admin'>('catalog');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedProject, setSelectedProject] = useState<Project | null>(null);
+  const [selectedProject, setSelectedProject] = useState<Project | null>(() => {
+    if (!initialProjectSlug) return null;
+    return (persistedProjects ?? []).find((p) => p.slug === initialProjectSlug) ?? null;
+  });
 
   // Keep selected project in sync with any project mutations (sponsorship application, handover, archive/restore)
   const activeSelectedProject = useMemo(() => {
