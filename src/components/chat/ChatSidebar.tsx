@@ -140,13 +140,16 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
 
   if (collapsed) {
     return (
-      <aside className="w-12 h-full shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col items-center py-4 gap-3 overflow-hidden">
+      <aside className="w-full h-11 lg:w-12 lg:h-full shrink-0 bg-[var(--bg-surface)] border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] flex items-center justify-between lg:flex-col lg:justify-start px-4 lg:px-0 lg:py-4 gap-3 overflow-hidden">
+        <span className="lg:hidden text-xs font-medium text-[var(--text-secondary)] truncate">
+          {activeThread ? `Assigned tasks · ${activeThread.name}` : "Assigned tasks"}
+        </span>
         <button
           type="button"
           onClick={onToggleCollapse}
           title="Expand sidebar"
           aria-label="Expand sidebar"
-          className="size-8 rounded-[var(--radius-sm)] bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-hover)] transition-colors cursor-pointer"
+          className="size-8 rounded-[var(--radius-sm)] bg-[var(--bg-surface-elevated)] border border-[var(--border-default)] flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-hover)] transition-colors cursor-pointer shrink-0"
         >
           <PanelLeftOpen size={16} strokeWidth={1.5} />
         </button>
@@ -155,7 +158,7 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({
   }
 
   return (
-    <aside className="w-full lg:w-72 lg:h-full max-h-[260px] lg:max-h-none shrink-0 bg-[var(--bg-surface)] border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] flex flex-col min-h-0 overflow-hidden">
+    <aside className="w-full lg:w-72 lg:h-full max-h-[210px] sm:max-h-[250px] lg:max-h-none shrink-0 bg-[var(--bg-surface)] border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] flex flex-col min-h-0 overflow-hidden">
       {/* Sidebar header */}
       <div className="h-16 px-4 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
         <div className="min-w-0">

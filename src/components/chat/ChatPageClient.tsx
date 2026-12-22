@@ -44,7 +44,7 @@ export const ChatPageClient: React.FC<ChatPageClientProps> = ({
   };
 
   return (
-    <div className="h-screen overflow-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="h-[100dvh] overflow-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Header
         currentTab="chat"
         setCurrentTab={() => {

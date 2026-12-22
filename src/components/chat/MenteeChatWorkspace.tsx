@@ -151,7 +151,7 @@ export const MenteeChatWorkspace: React.FC<MenteeChatWorkspaceProps> = ({
       }`}
     >
       {/* Workspace header */}
-      <div className="bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-6 py-3 flex items-center justify-between gap-3 shrink-0">
+      <div className="bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-4 sm:px-6 py-3 flex items-center justify-between gap-3 shrink-0">
         <div className="min-w-0">
           <h1 className="text-lg font-semibold text-[var(--text-primary)] leading-tight">
             Chat
