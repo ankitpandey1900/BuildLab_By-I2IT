@@ -5,12 +5,6 @@ import { Moon, Sun, Glasses, Check, ChevronDown } from "lucide-react";
 
 export type ThemeMode = "dark" | "light" | "eye protect";
 
-interface ThemeOption {
-  id: ThemeMode;
-  name: string;
-  icon: React.ReactNode;
-}
-
 export const ThemeToggle: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>("dark");
   const [isOpen, setIsOpen] = useState(false);
@@ -80,25 +74,26 @@ export const ThemeToggle: React.FC = () => {
     setIsOpen(false);
   };
 
-  const themeOptions: ThemeOption[] = [
+  const themeOptions: { id: ThemeMode; name: string; Icon: React.ComponentType<{ size?: number; className?: string }> }[] = [
     {
       id: "dark",
       name: "Dark",
-      icon: <Moon size={14} className="text-[var(--accent-primary)] shrink-0" />,
+      Icon: Moon,
     },
     {
       id: "light",
       name: "Light",
-      icon: <Sun size={14} className="text-orange-500 shrink-0" />,
+      Icon: Sun,
     },
     {
       id: "eye protect",
       name: "eye protect",
-      icon: <Glasses size={14} className="text-amber-400 shrink-0" />,
+      Icon: Glasses,
     },
   ];
 
   const currentOption = themeOptions.find((t) => t.id === theme) || themeOptions[0];
+  const ActiveIcon = currentOption.Icon;
 
   return (
     <div className="relative inline-block text-left" ref={containerRef}>
@@ -110,12 +105,10 @@ export const ThemeToggle: React.FC = () => {
         aria-expanded={isOpen}
         aria-label={`Theme: ${currentOption.name}`}
         title={`Current theme: ${currentOption.name}. Click to switch`}
-        className="flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--text-secondary)] shadow-2xs transition-all cursor-pointer hover:bg-[var(--bg-surface-elevated)] hover:border-[var(--border-default)] hover:text-[var(--text-pure)] group sm:min-h-0 sm:min-w-0 sm:justify-start"
+        className="flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--text-secondary)] shadow-2xs transition-colors cursor-pointer hover:bg-[var(--bg-surface-elevated)] hover:border-[var(--border-default)] hover:text-[var(--text-pure)] group sm:min-h-0 sm:min-w-0 sm:justify-start"
       >
-        <div className="flex items-center justify-center w-5 h-5 rounded-md bg-[var(--bg-surface-elevated)] group-hover:scale-105 transition-transform">
-          {theme === "dark" && <Moon size={13} className="text-[var(--accent-primary)]" />}
-          {theme === "light" && <Sun size={13} className="text-orange-500" />}
-          {theme === "eye protect" && <Glasses size={13} className="text-amber-400" />}
+        <div className="flex items-center justify-center w-5 h-5 rounded-md bg-[var(--bg-surface-elevated)]">
+          <ActiveIcon size={13} className="text-[var(--accent-primary)]" />
         </div>
         <ChevronDown
           size={12} 
@@ -126,29 +119,37 @@ export const ThemeToggle: React.FC = () => {
       {/* Floating Small & Simple Theme Dropdown */}
       {isOpen && (
         <div 
-          className="absolute right-0 mt-1.5 w-40 rounded-xl border border-[var(--border-default)] shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1 z-[100] animate-in fade-in zoom-in-95 duration-150"
+          className="absolute right-0 mt-1.5 w-40 rounded-xl border border-[var(--border-default)] shadow-[0_12px_32px_rgba(0,0,0,0.45)] p-1 z-[100]"
           style={{ backgroundColor: "var(--bg-surface)" }}
         >
           <div className="space-y-0.5">
             {themeOptions.map((opt) => {
               const isSelected = opt.id === theme;
+              const OptionIcon = opt.Icon;
               return (
                 <button
                   key={opt.id}
                   type="button"
                   onClick={() => switchTheme(opt.id)}
-                  className={`min-h-11 sm:min-h-0 w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                  className={`min-h-11 sm:min-h-0 w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     isSelected
-                      ? "bg-[var(--bg-surface-elevated)] text-[var(--text-pure)] font-semibold shadow-2xs"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-pure)] hover:bg-[var(--bg-surface-hover)]"
+                      ? "border border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-[var(--text-pure)] font-medium"
+                      : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-pure)] hover:bg-[var(--bg-surface-hover)]"
                   }`}
                 >
                   <span className="flex items-center gap-2">
-                    {opt.icon}
+                    <OptionIcon
+                      size={14}
+                      className={`shrink-0 ${
+                        isSelected
+                          ? "text-[var(--accent-primary)]"
+                          : "text-[var(--text-tertiary)]"
+                      }`}
+                    />
                     <span>{opt.name}</span>
                   </span>
                   {isSelected && (
-                    <Check size={13} className="text-emerald-400 shrink-0 animate-in zoom-in-50 duration-150" />
+                    <Check size={13} className="text-[var(--accent-primary)] shrink-0" />
                   )}
                 </button>
               );
