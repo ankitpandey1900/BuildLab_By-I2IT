@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Download, RefreshCw } from "lucide-react";
+import { AccreditationExportDialog } from "@/components/admin/AccreditationExportDialog";
 
 interface DepartmentMetrics {
   total: number;
@@ -127,6 +128,7 @@ export const AdminMetricsOverview: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [reloadVersion, setReloadVersion] = useState(0);
   const [chartWidth, setChartWidth] = useState(720);
+  const [isExportDialogOpen, setIsExportDialogOpen] = useState(false);
 
   useEffect(() => {
     const container = chartContainerRef.current;
@@ -210,7 +212,10 @@ export const AdminMetricsOverview: React.FC = () => {
         values: months.map((month) =>
           metrics.commitTrend
             .filter(
-              (entry) => entry.month === month && department.matches(entry.department)
+              (entry) =>
+                !entry.isDemoData &&
+                entry.month === month &&
+                department.matches(entry.department)
             )
             .reduce((total, entry) => total + entry.commits, 0)
         ),
@@ -220,7 +225,7 @@ export const AdminMetricsOverview: React.FC = () => {
     (total, series) => total + series.values.reduce((seriesTotal, value) => seriesTotal + value, 0),
     0
   );
-  const hasDemoSamples = metrics?.commitTrend.some((entry) => entry.isDemoData) ?? false;
+  const hasDemoSamples = false;
   const leadingSeries = commitSeries.reduce<(typeof commitSeries)[number] | null>(
     (leader, series) => {
       const count = series.values.reduce((total, value) => total + value, 0);
@@ -284,15 +289,25 @@ export const AdminMetricsOverview: React.FC = () => {
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-4">
         <h2 className="text-base font-semibold text-[var(--text-pure)]">Accreditation</h2>
-        <button
-          type="button"
-          onClick={() => setReloadVersion((version) => version + 1)}
-          disabled={isLoading}
-          className="btn btn-secondary btn-sm min-h-10 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <RefreshCw size={14} className={isLoading ? "animate-spin" : ""} aria-hidden="true" />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setIsExportDialogOpen(true)}
+            className="btn btn-primary btn-sm min-h-10 cursor-pointer"
+          >
+            <Download size={14} aria-hidden="true" />
+            Export
+          </button>
+          <button
+            type="button"
+            onClick={() => setReloadVersion((version) => version + 1)}
+            disabled={isLoading}
+            className="btn btn-secondary btn-sm min-h-10 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <RefreshCw size={14} className={isLoading ? "animate-spin" : ""} aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -645,6 +660,11 @@ export const AdminMetricsOverview: React.FC = () => {
           </section>
         </>
       ) : null}
+
+      <AccreditationExportDialog
+        isOpen={isExportDialogOpen}
+        onClose={() => setIsExportDialogOpen(false)}
+      />
     </div>
   );
 };
