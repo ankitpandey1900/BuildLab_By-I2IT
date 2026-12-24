@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
-import { ArrowLeft, ExternalLink, Users, Award, GraduationCap, Code } from "lucide-react";
+import { ArrowLeft, ExternalLink, Users, Award, GraduationCap, Code, AlertCircle, RefreshCw } from "lucide-react";
 import { motion } from "framer-motion";
-import { getTeamHead, getTeamMentors, getTeamList } from "@/data/teamsData";
+import { getTeamHead, getTeamMentors, getTeamList, type TeamMember, type TeamRole } from "@/data/teamsData";
+import type { PublicTeamMemberDTO } from "@/app/api/teams/route";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { HeadProfile } from "./HeadProfile";
 import { MentorCarousel } from "./MentorCarousel";
@@ -12,12 +13,80 @@ import { MentorCarousel } from "./MentorCarousel";
 interface TeamsPageProps {
   isAuthenticated?: boolean;
   userEmail?: string;
+  initialMembers?: PublicTeamMemberDTO[];
+  initialLoadFailed?: boolean;
 }
 
-export const TeamsPage: React.FC<TeamsPageProps> = () => {
-  const head = getTeamHead();
-  const mentors = getTeamMentors();
-  const team = getTeamList();
+function mapPublicMemberToTeamMember(member: PublicTeamMemberDTO): TeamMember {
+  const isFaculty = member.role.toLowerCase() === "faculty";
+  const mappedRole: TeamRole = isFaculty ? "mentor" : "team";
+  const dept = member.department?.trim() || "I2IT";
+  const year = member.academicYear?.trim();
+  const designation = isFaculty
+    ? `Faculty Mentor · ${dept}`
+    : year
+      ? `Student Lead · ${year}`
+      : `Student Lead · ${dept}`;
+
+  return {
+    id: member.id,
+    role: mappedRole,
+    name: member.name,
+    designation,
+    qualifications: member.department || "I2IT Campus",
+    teachingExperience: isFaculty ? "Faculty Guide" : "Student Lead",
+    industryExperience: member.academicYear || "Active",
+    specialization: member.skills.length > 0 ? member.skills : [dept],
+    description: member.bio?.trim() || "Verified BuildLab mentor and contributor at I2IT.",
+    image: member.image || "/icon.webp",
+  };
+}
+
+export const TeamsPage: React.FC<TeamsPageProps> = ({
+  initialMembers,
+  initialLoadFailed = false,
+}) => {
+  const [dbMembers, setDbMembers] = useState<PublicTeamMemberDTO[]>(initialMembers ?? []);
+  const [isLoading, setIsLoading] = useState<boolean>(initialMembers === undefined);
+  const [error, setError] = useState<string | null>(
+    initialLoadFailed ? "Unable to load verified team members from the database." : null
+  );
+
+  const fetchTeams = useCallback(async () => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/teams", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch teams (${res.status})`);
+      }
+      const data = (await res.json()) as { members?: PublicTeamMemberDTO[] };
+      setDbMembers(Array.isArray(data.members) ? data.members : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load team directory.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initialMembers === undefined && !initialLoadFailed) {
+      void fetchTeams();
+    }
+  }, [initialMembers, initialLoadFailed, fetchTeams]);
+
+  const hasDbEntries = dbMembers.length > 0;
+  const mappedDbMembers = dbMembers.map(mapPublicMemberToTeamMember);
+  const dbMentors = mappedDbMembers.filter((m) => m.role === "mentor");
+  const dbTeam = mappedDbMembers.filter((m) => m.role === "team");
+
+  const fallbackHead = getTeamHead();
+  const fallbackMentors = getTeamMentors();
+  const fallbackTeam = getTeamList();
+
+  const head = hasDbEntries ? undefined : fallbackHead;
+  const mentors = hasDbEntries ? (dbMentors.length > 0 ? dbMentors : fallbackMentors) : fallbackMentors;
+  const team = hasDbEntries ? (dbTeam.length > 0 ? dbTeam : fallbackTeam) : fallbackTeam;
 
   const totalCount = (head ? 1 : 0) + mentors.length + team.length;
   const headCount = head ? 1 : 0;
@@ -180,6 +249,35 @@ export const TeamsPage: React.FC<TeamsPageProps> = () => {
             >
               Students and teachers working together to build open-source projects for our campus.
             </motion.p>
+
+            {error && (
+              <div className="mx-auto mt-5 flex max-w-lg items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-left text-xs text-amber-200">
+                <div className="flex items-center gap-2">
+                  <AlertCircle size={15} className="shrink-0 text-amber-400" />
+                  <span>{error} Showing fallback directory.</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void fetchTeams()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2.5 py-1 font-mono text-[11px] font-medium hover:bg-amber-500/25 cursor-pointer"
+                >
+                  <RefreshCw size={11} />
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {isLoading && (
+              <div className="mx-auto mt-5 max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-4 py-3 text-xs font-mono text-[var(--text-secondary)]">
+                Loading verified faculty and student leads...
+              </div>
+            )}
+
+            {!isLoading && !error && totalCount === 0 && (
+              <div className="mx-auto mt-5 max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-4 py-3 text-xs text-[var(--text-secondary)]">
+                No verified faculty mentors or leads are published yet.
+              </div>
+            )}
           </div>
         </section>
 

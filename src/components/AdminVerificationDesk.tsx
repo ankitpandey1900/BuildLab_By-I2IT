@@ -21,6 +21,7 @@ import {
   Eye,
   GitBranch
 } from "lucide-react";
+import { RosterReconciliationPanel } from "@/components/admin/RosterReconciliationPanel";
 
 interface VerificationStudent {
   id: string;
@@ -660,6 +661,8 @@ export const AdminVerificationDesk: React.FC<AdminVerificationDeskProps> = ({
           </button>
         </div>
       </header>
+
+      <RosterReconciliationPanel onReconciled={fetchVerifications} />
 
       {rosterMap && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-l-2 border-emerald-500 py-2 pl-3 text-sm">
